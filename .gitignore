@@ -19,3 +19,9 @@ local.properties
 
 # OS files
 .DS_Store
+
+# Power measurement outputs and local tools
+scripts/power/results/
+scripts/power/.tools/
+scripts/power/.venv/
+scripts/power/__pycache__/
