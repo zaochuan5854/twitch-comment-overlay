@@ -26,4 +26,6 @@ dependencies {
     implementation(libs.androidx.lifecycle.service)
     implementation(libs.okhttp)
     testImplementation(libs.junit)
+    testImplementation(libs.okhttp.mockwebserver)
+    testImplementation(libs.kotlinx.coroutines.test)
 }
