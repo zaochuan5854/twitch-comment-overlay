@@ -183,18 +183,23 @@ class DanmakuField(capacity: Int, config: FieldConfig) {
 
 ### コメントのビットマップ化
 - 1 行。設定の文字色で塗り、設定の縁取り色で縁取る (初期値は白い文字に黒い縁取り。縁取りを `Paint.Style.STROKE` で描いてから塗りを描く)。
-- エモートは文字の高さに合わせてインラインで描く。エモート画像はメモリとディスクにキャッシュする。未取得なら最大 300ms 待ち、間に合わなければエモート名を文字で描く。
-- ビットマップの幅と高さが、配置計算の w と h になる。
+- エモートは文字の高さ (×1.2) に合わせてインラインに置く。ただし文字のビットマップには描き込まず、透明な場所 (プレースホルダー) を空け、「どのエモートを、どこに、どの大きさで」の一覧 (`EmotePlacement`) を別に返す。エモートだけのコメントは文字のビットマップを作らない。
+- エモート画像はメモリとディスクにキャッシュする。未取得なら最大 300ms 待ち、間に合わなければエモート名を文字で描く。解像度 (1.0 / 2.0 / 3.0) は描く高さ以上で最小のものを選ぶ。
+- コメントの幅と高さ (`RasterizedComment.width/height`) が、配置計算の w と h になる。
 
 ### 描画方式
 `CommentRenderer` インターフェースの裏に 2 つの実装を作り、XIG05 で消費電力を測ってどちらを使うか決める。
 
 - **A. OpenGL ES 3 + SurfaceView (本命)**
   - 透過の SurfaceView (`setZOrderOnTop(true)`、`holder.setFormat(TRANSLUCENT)`) に、描画スレッドの EGL コンテキストで描く。
-  - コメント 1 件 = テクスチャ 1 枚 = 四角形 1 つ。期限切れでテクスチャを解放する。
+  - **描画命令をまとめる** (1 フレームの GL 呼び出しをコメント数に依存させない)。
+    - コメントアトラス: 文字のビットマップは大きなテクスチャ (ページ) に棚詰めで置く。ページに入らない長いコメントだけ専用テクスチャ。
+    - エモートアトラス: エモート画像はキー (ID と解像度) ごとに 1 回だけ固定マスのアトラスに置き、同じエモートを使い回す。表示中のコメントが参照しているものは消さない (参照数)。追い出しは参照 0 のものから LRU。
+    - インスタンス描画: コメントとエモートを 1 インスタンス = 四角形 1 つとして、テクスチャごとに `glDrawArraysInstanced` 1 回で描く。
+    - 動きの計算は頂点シェーダ: インスタンスには配置時刻・開始 x・速さ・y (エモートはコメント内のずれも) を追加時に 1 回だけ書く。毎フレーム渡すのは現在時刻の uniform 1 つ。float の精度落ちを避けるため、時刻は基準時刻からの差にし、基準が古くなったら全インスタンスを書き直す。
   - `Surface.setFrameRate(fps, FRAME_RATE_COMPATIBILITY_DEFAULT)` を呼ぶ。描画スレッドの Choreographer で、設定 fps に合わせて vsync を間引く。
 - **B. ハードウェアアクセラレーションの Canvas (比較用の基準)**
-  - 自作の View の `onDraw` で `drawBitmap` を並べる。アクティブなコメントがあるときだけ `postInvalidateOnAnimation` する。
+  - 自作の View の `onDraw` で `drawBitmap` を並べる。x は `CommentMotion` から自分で計算し、エモートは共有のエモート画像を拡大縮小して描く。アクティブなコメントがあるときだけ `postInvalidateOnAnimation` する。
   - `View.setRequestedFrameRate` (API 35 以降) と `WindowManager.LayoutParams.preferredRefreshRate` で fps を伝える。
 - 共通: アクティブなコメントが 0 件になったら描画を止める。
 
@@ -246,5 +251,6 @@ P1、P2、P3 は互いに独立しているので並列で進められる。
 - `:twitch` `search/ChannelSearch.kt`: チャンネル検索のインターフェースと結果の型
 - `:overlay` `OverlaySettings.kt`、`OverlaySettingsStore.kt`: 設定の型と保存先 (DataStore)
 - `:overlay` `OverlayController.kt`: アプリからオーバーレイを起動・停止する入口、権限の補助関数
-- `:overlay` `render/CommentRenderer.kt`: 描画の実装 (GL / Canvas) が満たすインターフェースと、1 フレーム分の位置 (`FrameSnapshot`)。スレッドの約束は KDoc
-- `:overlay` `render/CommentRasterizer.kt`: コメントのビットマップ化のインターフェースと見た目 (`CommentStyle`)
+- `:overlay` `render/CommentRenderer.kt`: 描画の実装 (GL / Canvas) が満たすインターフェースと、コメントの動き (`CommentMotion`)。位置は renderer が毎フレーム自分で計算する。スレッドの約束は KDoc
+- `:overlay` `render/CommentRasterizer.kt`: コメントのビットマップ化のインターフェース、見た目 (`CommentStyle`)、結果 (`RasterizedComment`、`EmotePlacement`)
+- `:danmaku-core` `DanmakuField` の `startSecOf` / `startXOf` / `speedOf` / `yOf`: 配置済みコメントの動きの取り出し

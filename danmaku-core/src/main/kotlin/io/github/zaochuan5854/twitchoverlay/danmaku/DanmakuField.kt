@@ -42,6 +42,21 @@ class DanmakuField(
     val activeCount: Int
         get() = activeCountInternal
 
+    // 配置済みスロットの動き。x(t) = startX − speed × (t − startSec)。
+    // アクティブでないスロットの値は意味を持たない。描画側が自分で x を計算するために使う。
+
+    /** [slot] の配置時刻 (place に渡した nowSec)。 */
+    fun startSecOf(slot: Int): Double = startSecArr[slot]
+
+    /** [slot] の配置時の左端 x (配置時のフィールド幅 W)。 */
+    fun startXOf(slot: Int): Double = startXArr[slot]
+
+    /** [slot] の速さ (px/秒、左向きを正)。 */
+    fun speedOf(slot: Int): Double = speedArr[slot]
+
+    /** [slot] の上端 y。 */
+    fun yOf(slot: Int): Float = yArr[slot]
+
     // 空きスロットのスタック。pop すると 0, 1, 2, ... の順に使う。
     private val freeSlots = IntArray(capacity) { capacity - 1 - it }
     private var freeCount = capacity

@@ -1,31 +1,23 @@
 package io.github.zaochuan5854.twitchoverlay.overlay.render
 
-import android.graphics.Bitmap
 import android.view.View
 
 /**
- * 1 フレーム分のコメント位置。エンジンが 1 つを使い回す。
+ * コメント 1 件の動き。配置計算 (danmaku-core) が決めた値をそのまま渡す。
  *
- * [CommentRenderer.drawFrame] の呼び出し中だけ有効。描画を別スレッドで行う実装は、呼び出し中に中身をコピーすること。
- * 定常状態でメモリ確保をしないよう、配列は最大同時表示数で確保しておく。
+ * 時刻 t (秒) での左端は `x(t) = startX − speedPxPerSec × (t − startSec)`、上端は [y]。
+ * 時刻は `System.nanoTime()` (= Choreographer の frameTimeNanos と同じ時計) を秒にしたもの。
+ * renderer は毎フレームこの式で x を自分で計算する (エンジンはフレームごとの位置を渡さない)。
  */
-class FrameSnapshot(capacity: Int) {
-    /** スロット番号 ([CommentRenderer.addComment] の slot)。 */
-    val slots = IntArray(capacity)
-    /** コメント左端の x (px、ウィンドウ座標)。 */
-    val xs = FloatArray(capacity)
-    /** コメント上端の y (px、ウィンドウ座標)。 */
-    val ys = FloatArray(capacity)
-    /** 有効な要素数。0 なら何も描かない (透明にする)。 */
-    var count: Int = 0
-    /** このフレームの vsync 時刻 (Choreographer の frameTimeNanos)。 */
-    var frameTimeNanos: Long = 0L
-
-    val capacity: Int get() = slots.size
-}
+class CommentMotion(
+    val startSec: Double,
+    val startX: Double,
+    val speedPxPerSec: Double,
+    val y: Float,
+)
 
 /**
- * ビットマップ化済みのコメントを、指定された位置に描く。
+ * ビットマップ化済みのコメントを、[CommentMotion] に従って動かしながら描く。
  *
  * 実装は 2 つ: OpenGL ES (本命) と Canvas (比較用)。docs/DESIGN.md 7 章「描画方式」。
  *
@@ -39,20 +31,21 @@ interface CommentRenderer {
     val view: View
 
     /**
-     * コメントを登録する。[bitmap] の所有権は renderer に移る (不要になったら renderer が recycle してよい)。
-     * 同じ [slot] に既に登録があれば、古い方を解放して置き換える。
-     * 次の [drawFrame] から描画対象になる。
+     * コメントを登録する。次の [drawFrame] から描画対象になる。
+     * - [RasterizedComment.textBitmap] の所有権は renderer に移る (不要になったら recycle してよい)。
+     * - [EmotePlacement.image] は共有なので recycle も変更もしない。参照を持ち続けるのはよい。
+     * - 同じ [slot] に既に登録があれば、古い方を解放して置き換える。
      */
-    fun addComment(slot: Int, bitmap: Bitmap)
+    fun addComment(slot: Int, comment: RasterizedComment, motion: CommentMotion)
 
     /** コメントを解放する。登録がなければ何もしない。 */
     fun removeComment(slot: Int)
 
     /**
-     * 1 フレームを描く。[frame] の各要素の slot のビットマップを (x, y) に等倍で描く。
-     * `frame.count == 0` なら画面を透明にする (エンジンはその後ループを止める)。
+     * 時刻 [frameTimeNanos] の 1 フレームを描く。登録中のすべてのコメントを [CommentMotion] の式の位置に描く。
+     * 登録が 0 件なら画面を透明にする (エンジンはその後ループを止める)。
      */
-    fun drawFrame(frame: FrameSnapshot)
+    fun drawFrame(frameTimeNanos: Long)
 
     /** すべてのコメントを解放し、画面を透明にする。 */
     fun clear()
