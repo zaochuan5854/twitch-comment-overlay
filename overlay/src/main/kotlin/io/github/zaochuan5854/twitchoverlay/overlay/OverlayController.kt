@@ -17,12 +17,16 @@ import kotlinx.coroutines.flow.asStateFlow
 object OverlayController {
     /** オーバーレイ (前面サービス) を起動し、[channelLogin] のコメントを流し始める。動作中なら接続先を切り替える。 */
     fun start(context: Context, channelLogin: String) {
-        TODO("P3: feat/overlay-shell で実装")
+        val intent = Intent(context, OverlayService::class.java).apply {
+            action = OverlayService.ACTION_START
+            putExtra(OverlayService.EXTRA_CHANNEL, channelLogin)
+        }
+        context.startForegroundService(intent)
     }
 
     /** オーバーレイを停止する。動作していなければ何もしない。 */
     fun stop(context: Context) {
-        TODO("P3: feat/overlay-shell で実装")
+        context.stopService(Intent(context, OverlayService::class.java))
     }
 
     internal val mutableState = MutableStateFlow<OverlayState>(OverlayState.Stopped)
