@@ -21,38 +21,37 @@ class OverlaySettingsStore(context: Context) {
     private val dataStore = context.applicationContext.overlaySettingsDataStore
 
     val settings: Flow<OverlaySettings> = dataStore.data
-        .map { p ->
-            val d = OverlaySettings()
-            OverlaySettings(
-                durationSec = p[DURATION] ?: d.durationSec,
-                fps = p[FPS] ?: d.fps,
-                textSizeSp = p[TEXT_SIZE] ?: d.textSizeSp,
-                displayAreaPercent = p[DISPLAY_AREA] ?: d.displayAreaPercent,
-                maxComments = p[MAX_COMMENTS] ?: d.maxComments,
-                showEmotes = p[SHOW_EMOTES] ?: d.showEmotes,
-            ).coerced()
-        }
+        .map { p -> read(p).coerced() }
         .distinctUntilChanged()
 
     suspend fun update(transform: (OverlaySettings) -> OverlaySettings) {
         dataStore.edit { p ->
-            val d = OverlaySettings()
-            val current = OverlaySettings(
-                durationSec = p[DURATION] ?: d.durationSec,
-                fps = p[FPS] ?: d.fps,
-                textSizeSp = p[TEXT_SIZE] ?: d.textSizeSp,
-                displayAreaPercent = p[DISPLAY_AREA] ?: d.displayAreaPercent,
-                maxComments = p[MAX_COMMENTS] ?: d.maxComments,
-                showEmotes = p[SHOW_EMOTES] ?: d.showEmotes,
-            )
-            val next = transform(current).coerced()
+            val next = transform(read(p)).coerced()
             p[DURATION] = next.durationSec
             p[FPS] = next.fps
             p[TEXT_SIZE] = next.textSizeSp
             p[DISPLAY_AREA] = next.displayAreaPercent
             p[MAX_COMMENTS] = next.maxComments
             p[SHOW_EMOTES] = next.showEmotes
+            p[TEXT_COLOR] = next.textColor
+            p[OUTLINE_COLOR] = next.outlineColor
+            p[OPACITY] = next.opacityPercent
         }
+    }
+
+    private fun read(p: Preferences): OverlaySettings {
+        val d = OverlaySettings()
+        return OverlaySettings(
+            durationSec = p[DURATION] ?: d.durationSec,
+            fps = p[FPS] ?: d.fps,
+            textSizeSp = p[TEXT_SIZE] ?: d.textSizeSp,
+            displayAreaPercent = p[DISPLAY_AREA] ?: d.displayAreaPercent,
+            maxComments = p[MAX_COMMENTS] ?: d.maxComments,
+            showEmotes = p[SHOW_EMOTES] ?: d.showEmotes,
+            textColor = p[TEXT_COLOR] ?: d.textColor,
+            outlineColor = p[OUTLINE_COLOR] ?: d.outlineColor,
+            opacityPercent = p[OPACITY] ?: d.opacityPercent,
+        )
     }
 
     private companion object {
@@ -62,5 +61,8 @@ class OverlaySettingsStore(context: Context) {
         val DISPLAY_AREA = intPreferencesKey("display_area_percent")
         val MAX_COMMENTS = intPreferencesKey("max_comments")
         val SHOW_EMOTES = booleanPreferencesKey("show_emotes")
+        val TEXT_COLOR = intPreferencesKey("text_color")
+        val OUTLINE_COLOR = intPreferencesKey("outline_color")
+        val OPACITY = intPreferencesKey("opacity_percent")
     }
 }
