@@ -4,7 +4,9 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * アプリ (:app) からオーバーレイを操作する入口。
@@ -23,9 +25,10 @@ object OverlayController {
         TODO("P3: feat/overlay-shell で実装")
     }
 
-    /** 現在の状態。UI の表示に使う。 */
-    val state: StateFlow<OverlayState>
-        get() = TODO("P3: feat/overlay-shell で実装")
+    internal val mutableState = MutableStateFlow<OverlayState>(OverlayState.Stopped)
+
+    /** 現在の状態。UI の表示に使う。サービスが更新する。 */
+    val state: StateFlow<OverlayState> = mutableState.asStateFlow()
 }
 
 sealed interface OverlayState {
