@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import io.github.zaochuan5854.twitchoverlay.overlay.render.RendererKind
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,12 +18,27 @@ import kotlinx.coroutines.flow.asStateFlow
 object OverlayController {
     /** オーバーレイ (前面サービス) を起動し、[channelLogin] のコメントを流し始める。動作中なら接続先を切り替える。 */
     fun start(context: Context, channelLogin: String) {
+        start(context, channelLogin, OverlayService.DEFAULT_RENDERER, syntheticRatePerSec = 0.0)
+    }
+
+    /**
+     * 描画方式と擬似コメントを指定して起動する (デバッグ・消費電力の計測用)。
+     * [syntheticRatePerSec] > 0 なら、チャットに接続せず擬似コメントをそのレートで流す。
+     */
+    internal fun start(
+        context: Context,
+        channelLogin: String,
+        renderer: RendererKind,
+        syntheticRatePerSec: Double,
+    ) {
         // 空のまま前面サービスを起動すると、サービスが startForeground せずに終了してクラッシュするため弾く。
         val login = channelLogin.trim().removePrefix("#").lowercase()
         if (login.isEmpty()) return
         val intent = Intent(context, OverlayService::class.java).apply {
             action = OverlayService.ACTION_START
             putExtra(OverlayService.EXTRA_CHANNEL, login)
+            putExtra(OverlayService.EXTRA_RENDERER, renderer.name)
+            putExtra(OverlayService.EXTRA_SYNTHETIC_RATE, syntheticRatePerSec)
         }
         context.startForegroundService(intent)
     }

@@ -6,6 +6,7 @@ import android.hardware.input.InputManager
 import android.os.Build
 import android.util.Log
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 
 /**
@@ -18,31 +19,27 @@ internal class OverlayWindow(context: Context) {
     private val windowManager = appContext.getSystemService(WindowManager::class.java)
     private val maxOverlayAlpha: Float = maximumOverlayAlpha(appContext)
 
-    private var view: OverlayPlaceholderView? = null
+    private var view: View? = null
     private var params: WindowManager.LayoutParams? = null
-    private var channelLogin: String = ""
     private var displayAreaPercent: Int = OverlaySettings().displayAreaPercent
     private var opacityPercent: Int = OverlaySettings().opacityPercent
 
     val isAttached: Boolean
         get() = view != null
 
-    /** ウィンドウを表示する。表示中ならチャンネル名だけ更新する。 */
-    fun show(channelLogin: String) {
-        this.channelLogin = channelLogin
+    /**
+     * [content] (描画の View) をウィンドウとして表示する。同じ View を表示中なら何もしない。
+     * 別の View を表示中なら差し替える。
+     */
+    fun show(content: View) {
         val existing = view
-        if (existing != null) {
-            existing.channelLogin = channelLogin
-            return
-        }
+        if (existing === content) return
+        if (existing != null) hide()
         val (width, height) = currentGeometry()
         val layoutParams = createLayoutParams(width, height)
-        val newView = OverlayPlaceholderView(appContext).apply {
-            this.channelLogin = channelLogin
-        }
         try {
-            windowManager.addView(newView, layoutParams)
-            view = newView
+            windowManager.addView(content, layoutParams)
+            view = content
             params = layoutParams
         } catch (e: RuntimeException) {
             Log.e(TAG, "Failed to add overlay window", e)

@@ -17,19 +17,32 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
+import android.util.TypedValue
 import android.view.Display
 import androidx.lifecycle.LifecycleService
+import io.github.zaochuan5854.twitchoverlay.overlay.engine.CommentOverlayEngine
+import io.github.zaochuan5854.twitchoverlay.overlay.engine.SyntheticCommentSource
+import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentRenderer
+import io.github.zaochuan5854.twitchoverlay.overlay.render.DefaultCommentRasterizer
+import io.github.zaochuan5854.twitchoverlay.overlay.render.RendererKind
+import io.github.zaochuan5854.twitchoverlay.overlay.render.canvas.CanvasCommentRenderer
+import io.github.zaochuan5854.twitchoverlay.overlay.render.gl.GlCommentRenderer
+import io.github.zaochuan5854.twitchoverlay.twitch.chat.ChatEvent
+import io.github.zaochuan5854.twitchoverlay.twitch.chat.ChatMessage
+import io.github.zaochuan5854.twitchoverlay.twitch.chat.TwitchChatClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
 
 /**
  * オーバーレイの前面サービス。
  *
- * オーバーレイウィンドウの表示と、通知からの一時停止・停止を担当する。
- * コメントの受信・描画はまだつないでいない (TODO(P4))。
+ * チャットの受信 (またはデバッグ用の擬似コメント) を [CommentOverlayEngine] につなぎ、
+ * 描画の View をオーバーレイウィンドウに表示する。通知からの一時停止・停止も担当する。
  */
 class OverlayService : LifecycleService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -42,6 +55,13 @@ class OverlayService : LifecycleService() {
     private var paused: Boolean = false
     private var screenInteractive: Boolean = true
     private var foregroundStarted: Boolean = false
+
+    private lateinit var rasterizer: DefaultCommentRasterizer
+    private lateinit var chatClient: TwitchChatClient
+    private var settings: OverlaySettings = OverlaySettings()
+    private var renderer: CommentRenderer? = null
+    private var rendererKind: RendererKind? = null
+    private var engine: CommentOverlayEngine? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -73,11 +93,16 @@ class OverlayService : LifecycleService() {
         registerScreenReceiver()
         displayManager.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
 
+        rasterizer = DefaultCommentRasterizer(this, OverlayNetwork.okHttpClient)
+        chatClient = TwitchChatClient(OverlayNetwork.okHttpClient)
+
         val settingsStore = OverlaySettingsStore(this)
         serviceScope.launch {
-            settingsStore.settings.collect { settings ->
-                overlayWindow.setDisplayAreaPercent(settings.displayAreaPercent)
-                overlayWindow.setOpacityPercent(settings.opacityPercent)
+            settingsStore.settings.collect { newSettings ->
+                settings = newSettings
+                overlayWindow.setDisplayAreaPercent(newSettings.displayAreaPercent)
+                overlayWindow.setOpacityPercent(newSettings.opacityPercent)
+                engine?.updateSettings(newSettings)
             }
         }
     }
@@ -106,7 +131,11 @@ class OverlayService : LifecycleService() {
                     }
                     ensureStarted()
                 } else {
-                    startOrSwitchChannel(newChannel)
+                    val kind = intent.getStringExtra(EXTRA_RENDERER)
+                        ?.let { name -> RendererKind.entries.firstOrNull { it.name.equals(name, ignoreCase = true) } }
+                        ?: DEFAULT_RENDERER
+                    val syntheticRate = intent.getDoubleExtra(EXTRA_SYNTHETIC_RATE, 0.0)
+                    startOrSwitchChannel(newChannel, kind, syntheticRate)
                 }
                 return START_STICKY
             }
@@ -127,11 +156,10 @@ class OverlayService : LifecycleService() {
     }
 
     override fun onDestroy() {
-        // TODO(P4): チャンネル接続を停止し、受信したコメントの描画を止める。
         channelLogin = null
         paused = false
         serviceScope.cancel()
-        overlayWindow.hide()
+        releaseEngine()
         unregisterReceiver(screenReceiver)
         displayManager.unregisterDisplayListener(displayListener)
         if (foregroundStarted) {
@@ -142,17 +170,59 @@ class OverlayService : LifecycleService() {
         super.onDestroy()
     }
 
-    private fun startOrSwitchChannel(newChannel: String) {
-        val previous = channelLogin
-        val isSwitch = previous != null && previous != newChannel
-        if (isSwitch) {
-            // TODO(P4): 以前のチャンネル接続を停止してから新しい接続を開始する。
-            Log.d(TAG, "Switching channel: $previous -> $newChannel")
-        }
+    private fun startOrSwitchChannel(newChannel: String, kind: RendererKind, syntheticRate: Double) {
+        Log.d(TAG, "Start: channel=$newChannel renderer=$kind syntheticRate=$syntheticRate")
         channelLogin = newChannel
         paused = false
-        // TODO(P4): チャンネル接続を開始し、受信したコメントを描画へつなぐ。
+        val engine = ensureEngine(kind)
+        engine.start(commentSource(newChannel, syntheticRate))
         ensureStarted()
+    }
+
+    /** コメントの供給元。[syntheticRate] > 0 なら擬似コメント (計測用)、それ以外は実際のチャット。 */
+    private fun commentSource(channel: String, syntheticRate: Double): Flow<ChatMessage> =
+        if (syntheticRate > 0.0) {
+            SyntheticCommentSource().messages(syntheticRate)
+        } else {
+            chatClient.events(channel).mapNotNull { event ->
+                when (event) {
+                    is ChatEvent.Message -> event.message
+                    ChatEvent.Connected -> {
+                        Log.d(TAG, "Chat connected: $channel")
+                        null
+                    }
+                    is ChatEvent.Disconnected -> {
+                        Log.d(TAG, "Chat disconnected: $channel", event.cause)
+                        null
+                    }
+                }
+            }
+        }
+
+    /** [kind] の描画でエンジンを用意する。描画方式が変わったら作り直す。 */
+    private fun ensureEngine(kind: RendererKind): CommentOverlayEngine {
+        val current = engine
+        if (current != null && rendererKind == kind) return current
+        releaseEngine()
+        val newRenderer = when (kind) {
+            RendererKind.GL -> GlCommentRenderer(this)
+            RendererKind.CANVAS -> CanvasCommentRenderer(this)
+        }
+        val spToPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 1f, resources.displayMetrics)
+        val newEngine = CommentOverlayEngine(newRenderer, rasterizer, spToPx)
+        newEngine.updateSettings(settings)
+        renderer = newRenderer
+        rendererKind = kind
+        engine = newEngine
+        return newEngine
+    }
+
+    private fun releaseEngine() {
+        engine?.release()
+        engine = null
+        renderer = null
+        rendererKind = null
+        overlayWindow.hide()
     }
 
     private fun ensureStarted() {
@@ -162,7 +232,8 @@ class OverlayService : LifecycleService() {
         } else {
             notificationManager.notify(NOTIFICATION_ID, buildNotification(channel, paused))
         }
-        overlayWindow.show(channel)
+        if (!paused) renderer?.let { overlayWindow.show(it.view) }
+        updateRenderingEnabled()
         OverlayController.mutableState.value = OverlayState.Running(channel, paused)
     }
 
@@ -170,9 +241,11 @@ class OverlayService : LifecycleService() {
         val channel = channelLogin ?: return
         paused = !paused
         if (paused) {
+            updateRenderingEnabled()
             overlayWindow.hide()
         } else {
-            overlayWindow.show(channel)
+            renderer?.let { overlayWindow.show(it.view) }
+            updateRenderingEnabled()
         }
         if (foregroundStarted) {
             notificationManager.notify(NOTIFICATION_ID, buildNotification(channel, paused))
@@ -183,8 +256,13 @@ class OverlayService : LifecycleService() {
     private fun setScreenInteractive(interactive: Boolean) {
         if (screenInteractive == interactive) return
         screenInteractive = interactive
-        // TODO(P4): screenInteractive に合わせて描画ループを停止・再開する (受信は続ける)。
         Log.d(TAG, "Screen interactive: $interactive")
+        updateRenderingEnabled()
+    }
+
+    /** 一時停止中と画面オフの間は描画しない (流れているコメントは消え、届いたコメントは捨てる。受信は続ける)。 */
+    private fun updateRenderingEnabled() {
+        engine?.setRenderingEnabled(!paused && screenInteractive)
     }
 
     private fun startForegroundWithNotification(channelLogin: String, paused: Boolean) {
@@ -279,5 +357,10 @@ class OverlayService : LifecycleService() {
         internal const val ACTION_TOGGLE_PAUSE = "io.github.zaochuan5854.twitchoverlay.overlay.action.TOGGLE_PAUSE"
         internal const val ACTION_STOP = "io.github.zaochuan5854.twitchoverlay.overlay.action.STOP"
         internal const val EXTRA_CHANNEL = "io.github.zaochuan5854.twitchoverlay.overlay.extra.CHANNEL"
+        internal const val EXTRA_RENDERER = "io.github.zaochuan5854.twitchoverlay.overlay.extra.RENDERER"
+        internal const val EXTRA_SYNTHETIC_RATE = "io.github.zaochuan5854.twitchoverlay.overlay.extra.SYNTHETIC_RATE"
+
+        /** 既定の描画方式。消費電力の比較 (P5) の結果で決める。 */
+        internal val DEFAULT_RENDERER = RendererKind.GL
     }
 }

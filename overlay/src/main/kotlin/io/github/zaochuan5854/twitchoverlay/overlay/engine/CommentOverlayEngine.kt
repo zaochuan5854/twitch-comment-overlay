@@ -28,6 +28,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * 受信したコメントをビットマップ化し、配置計算 (danmaku-core) を経て描画するエンジン。
@@ -64,6 +66,12 @@ class CommentOverlayEngine(
     private val engineScope = CoroutineScope(SupervisorJob())
     private val workerDispatcher = Dispatchers.Default.limitedParallelism(1)
     private var sourceJob: Job? = null
+
+    /**
+     * [CommentRasterizer] は同時に呼べない (Paint などを使い回す) 。rasterize はエモート取得で suspend し、
+     * その間に start() で置き換えた新しい供給元が同じワーカーで動き出すことがあるため、排他する。
+     */
+    private val rasterizeMutex = Mutex()
     private var lastLayoutWidth = -1
     private var lastLayoutHeight = -1
 
@@ -222,7 +230,7 @@ class CommentOverlayEngine(
             showEmotes = settings.showEmotes,
         )
         val bitmap: Bitmap = try {
-            rasterizer.rasterize(message, style) ?: return
+            rasterizeMutex.withLock { rasterizer.rasterize(message, style) } ?: return
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
