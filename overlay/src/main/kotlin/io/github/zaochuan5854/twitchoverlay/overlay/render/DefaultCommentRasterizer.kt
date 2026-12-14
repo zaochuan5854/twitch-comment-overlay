@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.RectF
 import android.graphics.Typeface
 import io.github.zaochuan5854.twitchoverlay.twitch.chat.ChatMessage
 import kotlinx.coroutines.async
@@ -20,12 +19,14 @@ import kotlin.math.floor
  *
  * - 1 行。文字は太字、縁取り ([Paint.Style.STROKE]、太さは文字サイズの 1/8、[Paint.Join.ROUND]) を
  *   描いてから塗りを重ねる。
- * - エモートは文字の高さ (文字サイズの 1.2 倍) に合わせて縦横比を保って行の中央に描く。縁取りはしない。
+ * - エモートは文字の高さ (文字サイズの 1.2 倍) に合わせて縦横比を保って行の中央に置く。文字と縁取りの
+ *   ビットマップには描き込まず、透明な場所を空けて [EmotePlacement] として返す。縁取りはしない。
  * - エモート画像は [httpClient] で取得し、メモリと `context.cacheDir/emotes/` にキャッシュする。
  *   取得は最大 300ms 待ち、間に合わなければエモート名を文字として描く (取得は裏で続ける)。
  *   [CommentStyle.showEmotes] が false なら取得しない。
  * - 幅の上限は [MAX_BITMAP_WIDTH] px。超える場合は末尾を切り詰めて「…」を付ける。
  * - 返すビットマップは [Bitmap.Config.ARGB_8888] の通常の (HARDWARE ではない) ビットマップ。
+ *   文字がなければ (エモートだけのコメントなど) `textBitmap` は null。
  * - 本文が空白だけなら null。
  *
  * スレッド:
@@ -55,15 +56,13 @@ class DefaultCommentRasterizer(
         style = Paint.Style.STROKE
         strokeJoin = Paint.Join.ROUND
     }
-    private val emotePaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val fontMetrics = Paint.FontMetrics()
-    private val dstRect = RectF()
     private val canvas = Canvas()
 
     private val items = ArrayList<LayoutItem>()
     private var itemCount = 0
 
-    override suspend fun rasterize(message: ChatMessage, style: CommentStyle): Bitmap? {
+    override suspend fun rasterize(message: ChatMessage, style: CommentStyle): RasterizedComment? {
         val textSize = style.textSizePx
         if (message.text.isBlank() || !textSize.isFinite() || textSize <= 0f) return null
 
@@ -75,7 +74,7 @@ class DefaultCommentRasterizer(
         }
     }
 
-    private suspend fun rasterizeInternal(message: ChatMessage, style: CommentStyle): Bitmap? {
+    private suspend fun rasterizeInternal(message: ChatMessage, style: CommentStyle): RasterizedComment? {
         val textSize = style.textSizePx
         val outlineWidth = textSize * OUTLINE_WIDTH_RATIO
         val padding = outlineWidth
@@ -104,19 +103,23 @@ class DefaultCommentRasterizer(
             when (segment) {
                 is CommentSegment.Text -> {
                     val width = fillPaint.measureText(segment.text)
-                    addItem(text = segment.text, bitmap = null, width = width)
+                    addTextItem(segment.text, width)
                     totalWidth += width
                 }
 
                 is CommentSegment.Emote -> {
                     val bitmap = emoteBitmaps[segment.id]
-                    if (style.showEmotes && bitmap != null && bitmap.height > 0) {
+                    if (style.showEmotes && bitmap != null && bitmap.height > 0 && bitmap.width > 0) {
                         val width = emoteHeight * (bitmap.width.toFloat() / bitmap.height.toFloat())
-                        addItem(text = null, bitmap = bitmap, width = width)
+                        addEmoteItem(
+                            key = EmoteUrls.cacheKey(segment.id, emoteScale),
+                            bitmap = bitmap,
+                            width = width,
+                        )
                         totalWidth += width
                     } else {
                         val width = fillPaint.measureText(segment.name)
-                        addItem(text = segment.name, bitmap = null, width = width)
+                        addTextItem(segment.name, width)
                         totalWidth += width
                     }
                 }
@@ -129,41 +132,83 @@ class DefaultCommentRasterizer(
             totalWidth = truncateToWidth(maxContentWidth)
         }
 
-        val bitmapWidth = ceil(totalWidth + 2f * padding).toInt().coerceIn(1, MAX_BITMAP_WIDTH)
-        val bitmapHeight = ceil(lineHeight + 2f * padding).toInt().coerceAtLeast(1)
-        val bitmap = Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
-        canvas.setBitmap(bitmap)
-
+        val commentWidth = ceil(totalWidth + 2f * padding).toInt().coerceIn(1, MAX_BITMAP_WIDTH)
+        val commentHeight = ceil(lineHeight + 2f * padding).toInt().coerceAtLeast(1)
         val baseline = padding + (lineHeight - textHeight) / 2f - fontMetrics.ascent
         val emoteTop = padding + (lineHeight - emoteHeight) / 2f
 
-        // まずすべての文字の縁取りを描く。
-        var x = padding
+        var hasText = false
         for (i in 0 until itemCount) {
             val item = items[i]
-            val text = item.text
-            if (text != null) {
-                canvas.drawText(text, x, baseline, strokePaint)
+            if (item.emoteKey == null && !item.text.isNullOrBlank()) {
+                hasText = true
+                break
             }
-            x += item.width
         }
-        // 塗りとエモートを重ねる。
-        x = padding
-        for (i in 0 until itemCount) {
-            val item = items[i]
-            val text = item.text
-            if (text != null) {
-                canvas.drawText(text, x, baseline, fillPaint)
-            } else {
-                val emoteBitmap = item.bitmap
-                if (emoteBitmap != null) {
-                    dstRect.set(x, emoteTop, x + item.width, emoteTop + emoteHeight)
-                    canvas.drawBitmap(emoteBitmap, null, dstRect, emotePaint)
+
+        val textBitmap: Bitmap? = if (hasText) {
+            val bitmap = Bitmap.createBitmap(commentWidth, commentHeight, Bitmap.Config.ARGB_8888)
+            canvas.setBitmap(bitmap)
+
+            // まずすべての文字の縁取りを描く。
+            var x = padding
+            for (i in 0 until itemCount) {
+                val item = items[i]
+                val text = item.text
+                if (item.emoteKey == null && text != null) {
+                    canvas.drawText(text, x, baseline, strokePaint)
                 }
+                x += item.width
             }
-            x += item.width
+            // 塗りを重ねる。エモートの場所は透明のまま残す。
+            x = padding
+            for (i in 0 until itemCount) {
+                val item = items[i]
+                val text = item.text
+                if (item.emoteKey == null && text != null) {
+                    canvas.drawText(text, x, baseline, fillPaint)
+                }
+                x += item.width
+            }
+            canvas.setBitmap(null)
+            bitmap
+        } else {
+            null
         }
-        return bitmap
+
+        val emoteCount = items.countEmoteItems()
+        val emotes = if (emoteCount == 0) {
+            emptyList()
+        } else {
+            val list = ArrayList<EmotePlacement>(emoteCount)
+            var x = padding
+            for (i in 0 until itemCount) {
+                val item = items[i]
+                val key = item.emoteKey
+                val image = item.bitmap
+                if (key != null && image != null) {
+                    list.add(
+                        EmotePlacement(
+                            key = key,
+                            image = image,
+                            x = x,
+                            y = emoteTop,
+                            width = item.width,
+                            height = emoteHeight,
+                        ),
+                    )
+                }
+                x += item.width
+            }
+            list
+        }
+
+        return RasterizedComment(
+            width = commentWidth,
+            height = commentHeight,
+            textBitmap = textBitmap,
+            emotes = emotes,
+        )
     }
 
     private suspend fun loadEmoteBitmaps(
@@ -211,7 +256,7 @@ class DefaultCommentRasterizer(
                 continue
             }
             val text = item.text
-            if (text != null) {
+            if (item.emoteKey == null && text != null) {
                 val prefixEnd = maxFittingPrefixEnd(text, available - used)
                 if (prefixEnd > 0) {
                     val prefix = text.substring(0, prefixEnd)
@@ -224,11 +269,11 @@ class DefaultCommentRasterizer(
 
         var outCount = kept
         if (partialText != null) {
-            setItem(outCount, text = partialText, bitmap = null, width = partialWidth)
+            setTextItem(outCount, partialText, partialWidth)
             outCount++
             used += partialWidth
         }
-        setItem(outCount, text = ELLIPSIS, bitmap = null, width = ellipsisWidth)
+        setTextItem(outCount, ELLIPSIS, ellipsisWidth)
         outCount++
         used += ellipsisWidth
         itemCount = outCount
@@ -253,19 +298,40 @@ class DefaultCommentRasterizer(
         return if (low == 0) 0 else text.offsetByCodePoints(0, low)
     }
 
-    private fun addItem(text: String?, bitmap: Bitmap?, width: Float) {
-        setItem(itemCount, text, bitmap, width)
+    private fun addTextItem(text: String, width: Float) {
+        setTextItem(itemCount, text, width)
         itemCount++
     }
 
-    private fun setItem(index: Int, text: String?, bitmap: Bitmap?, width: Float) {
+    private fun addEmoteItem(key: String, bitmap: Bitmap, width: Float) {
+        while (items.size <= itemCount) {
+            items.add(LayoutItem())
+        }
+        val item = items[itemCount]
+        item.text = null
+        item.emoteKey = key
+        item.bitmap = bitmap
+        item.width = width
+        itemCount++
+    }
+
+    private fun setTextItem(index: Int, text: String, width: Float) {
         while (items.size <= index) {
             items.add(LayoutItem())
         }
         val item = items[index]
         item.text = text
-        item.bitmap = bitmap
+        item.emoteKey = null
+        item.bitmap = null
         item.width = width
+    }
+
+    private fun List<LayoutItem>.countEmoteItems(): Int {
+        var count = 0
+        for (i in 0 until itemCount) {
+            if (this[i].emoteKey != null) count++
+        }
+        return count
     }
 
     private fun clearItemCount() {
@@ -275,6 +341,7 @@ class DefaultCommentRasterizer(
     private fun resetItems() {
         for (item in items) {
             item.text = null
+            item.emoteKey = null
             item.bitmap = null
             item.width = 0f
         }
@@ -283,6 +350,7 @@ class DefaultCommentRasterizer(
 
     private class LayoutItem {
         var text: String? = null
+        var emoteKey: String? = null
         var bitmap: Bitmap? = null
         var width: Float = 0f
     }

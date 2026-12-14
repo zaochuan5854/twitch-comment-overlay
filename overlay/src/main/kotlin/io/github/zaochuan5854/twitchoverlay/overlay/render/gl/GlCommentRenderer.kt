@@ -3,7 +3,10 @@ package io.github.zaochuan5854.twitchoverlay.overlay.render.gl
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -17,15 +20,29 @@ import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentMotion
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentRenderer
-import io.github.zaochuan5854.twitchoverlay.overlay.render.FrameSnapshot
+import io.github.zaochuan5854.twitchoverlay.overlay.render.EmotePlacement
+import io.github.zaochuan5854.twitchoverlay.overlay.render.RasterizedComment
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.max
 
 /**
  * OpenGL ES 3 + SurfaceView による [CommentRenderer] の実装。docs/DESIGN.md 7 章「描画方式」の A。
+ *
+ * 描画はインスタンス描画でバッチ化する:
+ * - 文字ビットマップはコメントアトラス (棚詰めページ) に置き、周囲に透明な余白を取る。
+ *   ページに入らない長いコメントは専用テクスチャにする。空になったページは削除する。
+ * - エモート画像はキーごとに固定マスのエモートアトラスへ 1 回だけアップロードし、
+ *   参照数が 0 のものから LRU で追い出す。表示中のコメントが使うものは消さない。
+ * - 1 インスタンス = 1 四角形。テクスチャ (ページ) ごとに glDrawArraysInstanced 1 回で描く。
+ *   インスタンスデータは追加・削除のときだけ更新する。
+ * - 移動は頂点シェーダで行い、毎フレーム渡すのは基準時刻からの相対時刻 1 個だけ。
+ *   基準が古くなったら全インスタンスの時刻を書き直す。
  *
  * 生成と [view] の参照はメインスレッド。それ以外のメソッドはすべてエンジンスレッドから呼ばれる。
  * EGL コンテキストの作成、Surface の受け取り、EGL window surface の生成・破棄はすべて
@@ -39,17 +56,13 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
     private val lock = Any()
 
     // --- メインスレッド (SurfaceHolder.Callback) とエンジンスレッドで共有する状態 ---
-    /** Surface の状態が変わるたびに増える。エンジンスレッドはこれを見て反映する。 */
     private var surfaceGeneration: Long = 0L
     private var pendingSurface: Surface? = null
     private var pendingWidth: Int = 0
     private var pendingHeight: Int = 0
     private var engineHandler: Handler? = null
-    /** release() の処理中。新しい Surface の通知は無視する。 */
     private var releasing: Boolean = false
-    /** release() が完了した。 */
     private var released: Boolean = false
-    /** surfaceDestroyed の完了待ち。release が先に片付けた場合も起こす。 */
     private var destroyWaiter: CountDownLatch? = null
 
     // --- エンジンスレッドだけが触る状態 ---
@@ -70,25 +83,77 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
     private var glResourcesCreated: Boolean = false
     private var glResourcesFailed: Boolean = false
     private var programId: Int = 0
-    private var vboId: Int = 0
-    private var vaoId: Int = 0
-    private var rectLocation: Int = -1
+    private var quadVboId: Int = 0
+    private var timeLocation: Int = -1
+    private var viewportLocation: Int = -1
     private var textureLocation: Int = -1
+    private var viewportUniformWidth: Int = -1
+    private var viewportUniformHeight: Int = -1
 
     private var requestedFps: Int? = null
 
-    // スロット番号で直接引くテクスチャ表 (毎フレームの boxing や割り当てを避ける)。
-    private var textureIds = IntArray(0)
-    private var textureWidths = IntArray(0)
-    private var textureHeights = IntArray(0)
-    private var pendingBitmaps: Array<Bitmap?> = arrayOfNulls(0)
-    private var pendingBitmapCount = 0
+    private var maxTextureSize: Int = 2048
+    private var pageSize: Int = 2048
+    private var emoteAtlasState: EmoteAtlasState? = null
+    private val timeBase = MotionTimeBase()
 
-    // コンテキストが current でない間に削除を頼まれたテクスチャ。
-    private var pendingDeleteIds = IntArray(0)
-    private var pendingDeleteCount = 0
+    private val pages = ArrayList<DrawPage>()
+    private val commentAtlasPages = ArrayList<DrawPage>()
+    private val emotePages = ArrayList<DrawPage>()
+
+    // スロット番号 -> そのコメントが使うインスタンスハンドル ID。
+    private var slotHandles: Array<IntArray?> = arrayOfNulls(0)
+
+    // インスタンスハンドル ID -> ページ・位置・解放情報。
+    private var handlePage: Array<DrawPage?> = arrayOfNulls(0)
+    private var handleIndex: IntArray = IntArray(0)
+    private var handleKey: Array<String?> = arrayOfNulls(0)
+    private var handleRegion: Array<ShelfAllocator.Region?> = arrayOfNulls(0)
+    private var nextHandleId: Int = 0
+    private var freeHandles: IntArray = IntArray(32)
+    private var freeHandleCount: Int = 0
+
+    // コンテキストが current でない間に届いた追加・削除。
+    private val pendingOps = ArrayDeque<PendingOp>()
+
+    // コンテキストが current でない間に頼まれた GL オブジェクトの削除。
+    private var pendingDeleteTextures = IntArray(0)
+    private var pendingDeleteTextureCount = 0
+    private var pendingDeleteBuffers = IntArray(0)
+    private var pendingDeleteBufferCount = 0
+    private var pendingDeleteVaos = IntArray(0)
+    private var pendingDeleteVaoCount = 0
 
     private val scratchId = IntArray(1)
+    private val instanceScratch = FloatArray(InstanceList.STRIDE)
+    private var uploadBuffer: ByteBuffer? = null
+    private var uploadFloatBuffer: FloatBuffer? = null
+    private val emoteUploadPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private var zeroUploadBuffer: ByteBuffer? = null
+
+    private class DrawPage(
+        val kind: Kind,
+        val textureId: Int,
+        val vaoId: Int,
+        val vboId: Int,
+        val allocator: ShelfAllocator?,
+    ) {
+        enum class Kind { COMMENT_ATLAS, COMMENT_DEDICATED, EMOTE }
+
+        val instances = InstanceList(INITIAL_PAGE_INSTANCE_CAPACITY)
+        var gpuCapacity: Int = 0
+        var needsFullUpload: Boolean = false
+    }
+
+    private sealed interface PendingOp {
+        class Add(
+            val slot: Int,
+            val comment: RasterizedComment,
+            val motion: CommentMotion,
+        ) : PendingOp
+
+        class Remove(val slot: Int) : PendingOp
+    }
 
     private val surfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
@@ -132,7 +197,6 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
                 } else {
                     handler = engineHandler
                     if (handler == null) {
-                        // エンジンスレッドがまだ分からないので待たない。
                         latch = null
                     } else {
                         val l = CountDownLatch(1)
@@ -189,100 +253,82 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         holder.addCallback(surfaceCallback)
     }
 
-    override fun addComment(slot: Int, bitmap: Bitmap) {
-        prepare()
-        if (slot < 0) {
-            bitmap.recycle()
+    override fun addComment(slot: Int, comment: RasterizedComment, motion: CommentMotion) {
+        if (isReleased()) {
+            comment.textBitmap?.recycle()
             return
         }
-        ensureSlotCapacity(slot)
-
-        val oldPending = pendingBitmaps[slot]
-        if (oldPending != null) {
-            oldPending.recycle()
-            pendingBitmaps[slot] = null
-            pendingBitmapCount--
+        if (slot < 0) {
+            comment.textBitmap?.recycle()
+            return
         }
-        val oldTexture = textureIds[slot]
-        if (oldTexture != 0) {
-            deleteTexture(oldTexture)
-            textureIds[slot] = 0
-            textureWidths[slot] = 0
-            textureHeights[slot] = 0
-        }
-
-        if (contextCurrent && glResourcesCreated) {
-            uploadTexture(slot, bitmap)
+        prepare()
+        if (canUseGl()) {
+            internalAdd(slot, comment, motion)
         } else {
-            pendingBitmaps[slot] = bitmap
-            pendingBitmapCount++
+            pendingOps.addLast(PendingOp.Add(slot, comment, motion))
         }
     }
 
     override fun removeComment(slot: Int) {
+        if (slot < 0 || isReleased()) return
         prepare()
-        if (slot < 0 || slot >= textureIds.size) return
-        val pending = pendingBitmaps[slot]
-        if (pending != null) {
-            pending.recycle()
-            pendingBitmaps[slot] = null
-            pendingBitmapCount--
-        }
-        val texture = textureIds[slot]
-        if (texture != 0) {
-            deleteTexture(texture)
-            textureIds[slot] = 0
-            textureWidths[slot] = 0
-            textureHeights[slot] = 0
+        if (canUseGl()) {
+            internalRemoveSlot(slot)
+        } else {
+            pendingOps.addLast(PendingOp.Remove(slot))
         }
     }
 
-    override fun drawFrame(frame: FrameSnapshot) {
+    override fun drawFrame(frameTimeNanos: Long) {
+        if (isReleased()) return
         prepare()
-        if (!contextCurrent || !glResourcesCreated) return
+        if (!canUseGl()) return
         val surface = eglWindowSurface
         if (surface == EGL14.EGL_NO_SURFACE) return
         if (viewportWidth <= 0 || viewportHeight <= 0) return
+
+        val frameSec = frameTimeNanos / NANOS_PER_SECOND
+        if (!timeBase.isInitialized) {
+            timeBase.setBase(frameSec)
+        } else {
+            val newBase = timeBase.nextBaseIfNeeded(frameSec)
+            if (newBase != null) {
+                rebaseTimeTo(newBase)
+            }
+        }
 
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
         GLES30.glClearColor(0f, 0f, 0f, 0f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
-        val count = frame.count
-        if (count > 0) {
-            GLES30.glUseProgram(programId)
-            GLES30.glBindVertexArray(vaoId)
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-            GLES30.glUniform1i(textureLocation, 0)
-
-            val slots = frame.slots
-            val xs = frame.xs
-            val ys = frame.ys
-            val limit = minOf(count, frame.capacity, slots.size, xs.size, ys.size)
-            val viewWidth = viewportWidth
-            val viewHeight = viewportHeight
-            val textureCount = textureIds.size
-            for (i in 0 until limit) {
-                val slot = slots[i]
-                if (slot < 0 || slot >= textureCount) continue
-                val texture = textureIds[slot]
-                if (texture == 0) continue
-                val width = textureWidths[slot].toFloat()
-                val height = textureHeights[slot].toFloat()
-                if (width <= 0f || height <= 0f) continue
-                val x = xs[i]
-                if (!GlGeometry.isHorizontallyVisible(x, width, viewWidth)) continue
-                val y = ys[i]
-
-                val left = GlGeometry.pixelToClipX(x, viewWidth)
-                val right = GlGeometry.pixelToClipX(x + width, viewWidth)
-                val top = GlGeometry.pixelToClipY(y, viewHeight)
-                val bottom = GlGeometry.pixelToClipY(y + height, viewHeight)
-
-                GLES30.glUniform4f(rectLocation, left, top, right, bottom)
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
-                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        var hasInstances = false
+        for (i in pages.indices) {
+            if (pages[i].instances.count > 0) {
+                hasInstances = true
+                break
             }
+        }
+        if (hasInstances) {
+            GLES30.glUseProgram(programId)
+            if (viewportUniformWidth != viewportWidth || viewportUniformHeight != viewportHeight) {
+                GLES30.glUniform2f(viewportLocation, viewportWidth.toFloat(), viewportHeight.toFloat())
+                viewportUniformWidth = viewportWidth
+                viewportUniformHeight = viewportHeight
+            }
+            GLES30.glUniform1f(timeLocation, timeBase.relative(frameSec))
+            for (i in pages.indices) {
+                val page = pages[i]
+                val count = page.instances.count
+                if (count <= 0) continue
+                if (page.needsFullUpload) {
+                    uploadAllInstances(page)
+                }
+                GLES30.glBindVertexArray(page.vaoId)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, page.textureId)
+                GLES30.glDrawArraysInstanced(GLES30.GL_TRIANGLE_STRIP, 0, 4, count)
+            }
+            GLES30.glBindVertexArray(0)
         }
 
         if (debuggable) checkGlError("drawFrame")
@@ -292,22 +338,11 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
     }
 
     override fun clear() {
+        if (isReleased()) return
         prepare()
-        for (i in pendingBitmaps.indices) {
-            pendingBitmaps[i]?.recycle()
-            pendingBitmaps[i] = null
-        }
-        pendingBitmapCount = 0
-        for (i in textureIds.indices) {
-            val texture = textureIds[i]
-            if (texture != 0) {
-                deleteTexture(texture)
-                textureIds[i] = 0
-                textureWidths[i] = 0
-                textureHeights[i] = 0
-            }
-        }
-        if (contextCurrent && glResourcesCreated && eglWindowSurface != EGL14.EGL_NO_SURFACE &&
+        dropPendingOps()
+        internalClear()
+        if (canUseGl() && eglWindowSurface != EGL14.EGL_NO_SURFACE &&
             viewportWidth > 0 && viewportHeight > 0
         ) {
             GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
@@ -319,6 +354,7 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
     }
 
     override fun setFrameRate(fps: Int) {
+        if (isReleased()) return
         prepare()
         requestedFps = fps
         windowSurface?.let { applyFrameRate(it, fps) }
@@ -339,38 +375,36 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
             Log.w(TAG, "Failed to remove surface callback", e)
         }
 
-        for (i in pendingBitmaps.indices) {
-            pendingBitmaps[i]?.recycle()
-            pendingBitmaps[i] = null
-        }
-        pendingBitmapCount = 0
+        dropPendingOps()
 
         if (contextCurrent && glResourcesCreated) {
             flushPendingDeletes()
-            for (i in textureIds.indices) {
-                val texture = textureIds[i]
-                if (texture != 0) {
-                    scratchId[0] = texture
-                    GLES30.glDeleteTextures(1, scratchId, 0)
-                    textureIds[i] = 0
-                }
+            for (i in pages.indices) {
+                val page = pages[i]
+                deleteGlObjectNow(TEXTURE, page.textureId)
+                deleteGlObjectNow(BUFFER, page.vboId)
+                deleteGlObjectNow(VAO, page.vaoId)
             }
             if (programId != 0) {
                 GLES30.glDeleteProgram(programId)
                 programId = 0
             }
-            if (vboId != 0) {
-                scratchId[0] = vboId
-                GLES30.glDeleteBuffers(1, scratchId, 0)
-                vboId = 0
-            }
-            if (vaoId != 0) {
-                scratchId[0] = vaoId
-                GLES30.glDeleteVertexArrays(1, scratchId, 0)
-                vaoId = 0
-            }
+            deleteGlObjectNow(BUFFER, quadVboId)
+            quadVboId = 0
         }
-        pendingDeleteCount = 0
+        pendingDeleteTextureCount = 0
+        pendingDeleteBufferCount = 0
+        pendingDeleteVaoCount = 0
+        pendingDeleteTextures = IntArray(0)
+        pendingDeleteBuffers = IntArray(0)
+        pendingDeleteVaos = IntArray(0)
+
+        pages.clear()
+        commentAtlasPages.clear()
+        emotePages.clear()
+        resetCommentState()
+        emoteAtlasState = null
+        timeBase.reset()
 
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
             destroyWindowSurfaceOnEngine()
@@ -395,13 +429,13 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         contextCurrent = false
         glResourcesCreated = false
         glResourcesFailed = false
-        rectLocation = -1
+        timeLocation = -1
+        viewportLocation = -1
         textureLocation = -1
-        textureIds = IntArray(0)
-        textureWidths = IntArray(0)
-        textureHeights = IntArray(0)
-        pendingBitmaps = arrayOfNulls(0)
-        pendingDeleteIds = IntArray(0)
+        viewportUniformWidth = -1
+        viewportUniformHeight = -1
+        uploadBuffer = null
+        uploadFloatBuffer = null
 
         val waiter: CountDownLatch?
         synchronized(lock) {
@@ -429,14 +463,20 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         engineThreadRecorded = true
     }
 
+    private fun isReleased(): Boolean = synchronized(lock) { released }
+
+    private fun canUseGl(): Boolean = contextCurrent && glResourcesCreated && !glResourcesFailed
+
     /** 呼び出しの先頭で EGL 初期化、Surface の反映、GL リソース準備、保留分の処理をまとめて行う。 */
     private fun prepare() {
         ensureEngineThread()
         ensureEglContext()
         syncSurfaceIfNeeded()
-        ensureGlResources()
-        flushPendingDeletes()
-        flushPendingBitmaps()
+        if (contextCurrent) ensureGlResources()
+        if (canUseGl()) {
+            flushPendingDeletes()
+            flushPendingOps()
+        }
     }
 
     private fun ensureEglContext() {
@@ -495,8 +535,6 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         eglConfig = config
         eglContext = context
 
-        // window surface が来る前にテクスチャをアップロードできるよう、surfaceless で current にしてみる。
-        // 非対応なら window surface を作るときに current にする。
         if (EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, context)) {
             contextCurrent = true
             surfacelessSupported = true
@@ -519,7 +557,6 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
             height = pendingHeight
         }
 
-        // 前の window surface は必ず先に外してから作り直す (サイズ変更にも対応)。
         if (eglWindowSurface != EGL14.EGL_NO_SURFACE) {
             destroyWindowSurfaceOnEngine()
         }
@@ -603,7 +640,7 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
     }
 
     private fun ensureGlResources() {
-        if (!contextCurrent || glResourcesCreated || glResourcesFailed) return
+        if (glResourcesCreated || glResourcesFailed) return
 
         val vertexShader = compileShader(GLES30.GL_VERTEX_SHADER, VERTEX_SHADER_SOURCE)
         val fragmentShader = compileShader(GLES30.GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SOURCE)
@@ -616,7 +653,6 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         val program = GLES30.glCreateProgram()
         GLES30.glAttachShader(program, vertexShader)
         GLES30.glAttachShader(program, fragmentShader)
-        GLES30.glBindAttribLocation(program, ATTRIB_POSITION, "aUnitPos")
         GLES30.glLinkProgram(program)
         val status = IntArray(1)
         GLES30.glGetProgramiv(program, GLES30.GL_LINK_STATUS, status, 0)
@@ -631,33 +667,45 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
             return
         }
         programId = program
-        rectLocation = GLES30.glGetUniformLocation(program, "uRect")
+        timeLocation = GLES30.glGetUniformLocation(program, "uTime")
+        viewportLocation = GLES30.glGetUniformLocation(program, "uViewport")
         textureLocation = GLES30.glGetUniformLocation(program, "uTex")
+        GLES30.glUseProgram(programId)
+        if (textureLocation >= 0) {
+            GLES30.glUniform1i(textureLocation, 0)
+        }
+        GLES30.glUseProgram(0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
 
+        // 単位四角形の VBO。
         val buffers = IntArray(1)
         GLES30.glGenBuffers(1, buffers, 0)
-        vboId = buffers[0]
-        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboId)
-        val vertices = ByteBuffer.allocateDirect(QUAD_VERTICES.size * 4)
+        quadVboId = buffers[0]
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVboId)
+        val quadData = ByteBuffer.allocateDirect(QUAD_VERTICES.size * 4)
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer()
-        vertices.put(QUAD_VERTICES)
-        vertices.position(0)
+        quadData.put(QUAD_VERTICES)
+        quadData.position(0)
         GLES30.glBufferData(
             GLES30.GL_ARRAY_BUFFER,
             QUAD_VERTICES.size * 4,
-            vertices,
+            quadData,
             GLES30.GL_STATIC_DRAW,
         )
-
-        GLES30.glGenVertexArrays(1, buffers, 0)
-        vaoId = buffers[0]
-        GLES30.glBindVertexArray(vaoId)
-        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboId)
-        GLES30.glEnableVertexAttribArray(ATTRIB_POSITION)
-        GLES30.glVertexAttribPointer(ATTRIB_POSITION, 2, GLES30.GL_FLOAT, false, 0, 0)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
-        GLES30.glBindVertexArray(0)
+
+        val maxSize = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, maxSize, 0)
+        maxTextureSize = if (maxSize[0] > 0) maxSize[0] else DEFAULT_PAGE_SIZE
+        val cellSize = EmoteAtlasState.DEFAULT_CELL_SIZE_PX
+        pageSize = (minOf(MAX_PAGE_SIZE, maxTextureSize) / cellSize) * cellSize
+        if (pageSize < cellSize) pageSize = cellSize
+        emoteAtlasState = EmoteAtlasState(
+            pageSizePx = pageSize,
+            cellSizePx = cellSize,
+            paddingPx = ATLAS_PADDING,
+        )
 
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         GLES30.glDisable(GLES30.GL_CULL_FACE)
@@ -687,34 +735,581 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         return shader
     }
 
-    private fun ensureSlotCapacity(slot: Int) {
-        if (slot < textureIds.size) return
-        var newSize = maxOf(16, textureIds.size * 2)
-        while (newSize <= slot) newSize *= 2
-        textureIds = textureIds.copyOf(newSize)
-        textureWidths = textureWidths.copyOf(newSize)
-        textureHeights = textureHeights.copyOf(newSize)
-        pendingBitmaps = pendingBitmaps.copyOf(newSize)
+    // ---------------------------------------------------------------------
+    // コメント登録・削除
+    // ---------------------------------------------------------------------
+
+    private fun internalAdd(slot: Int, comment: RasterizedComment, motion: CommentMotion) {
+        ensureSlotStorage(slot)
+        internalRemoveSlot(slot)
+
+        val newBase = timeBase.nextBaseIfNeeded(motion.startSec)
+        if (newBase != null) {
+            rebaseTimeTo(newBase)
+        }
+
+        val emoteCount = comment.emotes.size
+        val slotHandleIds = IntArray(1 + emoteCount)
+        var slotHandleCount = 0
+
+        val bitmap = comment.textBitmap
+        if (bitmap != null) {
+            val w = bitmap.width
+            val h = bitmap.height
+            if (w <= 0 || h <= 0 || w > maxTextureSize || h > maxTextureSize) {
+                bitmap.recycle()
+            } else {
+                fillCommonInstanceFields(motion)
+                instanceScratch[InstanceList.OFFSET_DX] = 0f
+                instanceScratch[InstanceList.OFFSET_DY] = 0f
+                instanceScratch[InstanceList.OFFSET_WIDTH] = w.toFloat()
+                instanceScratch[InstanceList.OFFSET_HEIGHT] = h.toFloat()
+
+                val paddedWidth = w + 2 * ATLAS_PADDING
+                val paddedHeight = h + 2 * ATLAS_PADDING
+                if (paddedWidth <= pageSize && paddedHeight <= pageSize) {
+                    var page: DrawPage? = null
+                    var region: ShelfAllocator.Region? = null
+                    for (i in commentAtlasPages.indices) {
+                        val candidate = commentAtlasPages[i]
+                        val allocated = candidate.allocator!!.allocate(w, h)
+                        if (allocated != null) {
+                            page = candidate
+                            region = allocated
+                            break
+                        }
+                    }
+                    if (page == null) {
+                        val created = createCommentAtlasPage()
+                        val allocated = created.allocator!!.allocate(w, h)
+                        if (allocated != null) {
+                            page = created
+                            region = allocated
+                        }
+                    }
+                    if (page != null && region != null) {
+                        uploadTextRegion(page, region, bitmap)
+                        val pageWidth = pageSize.toFloat()
+                        instanceScratch[InstanceList.OFFSET_U0] = region.x / pageWidth
+                        instanceScratch[InstanceList.OFFSET_V0] = region.y / pageWidth
+                        instanceScratch[InstanceList.OFFSET_U1] = (region.x + region.width) / pageWidth
+                        instanceScratch[InstanceList.OFFSET_V1] = (region.y + region.height) / pageWidth
+                        val handle = allocateHandle()
+                        val index = page.instances.add(instanceScratch, handle)
+                        handlePage[handle] = page
+                        handleIndex[handle] = index
+                        handleKey[handle] = null
+                        handleRegion[handle] = region
+                        onInstanceAdded(page, index)
+                        slotHandleIds[slotHandleCount++] = handle
+                    } else {
+                        bitmap.recycle()
+                    }
+                } else {
+                    // ページに入らない長いコメントは専用テクスチャにする。
+                    val textureId = createDedicatedTexture(bitmap)
+                    val page = createDrawPage(DrawPage.Kind.COMMENT_DEDICATED, textureId, null)
+                    instanceScratch[InstanceList.OFFSET_U0] = 0f
+                    instanceScratch[InstanceList.OFFSET_V0] = 0f
+                    instanceScratch[InstanceList.OFFSET_U1] = 1f
+                    instanceScratch[InstanceList.OFFSET_V1] = 1f
+                    val handle = allocateHandle()
+                    val index = page.instances.add(instanceScratch, handle)
+                    handlePage[handle] = page
+                    handleIndex[handle] = index
+                    handleKey[handle] = null
+                    handleRegion[handle] = null
+                    onInstanceAdded(page, index)
+                    slotHandleIds[slotHandleCount++] = handle
+                }
+            }
+        }
+
+        val emotes = comment.emotes
+        var i = 0
+        while (i < emotes.size) {
+            val placement = emotes[i]
+            i++
+            val handle = addEmoteInstance(slot, placement, motion) ?: continue
+            if (slotHandleCount < slotHandleIds.size) {
+                slotHandleIds[slotHandleCount++] = handle
+            }
+        }
+
+        slotHandles[slot] = if (slotHandleCount == slotHandleIds.size) {
+            slotHandleIds
+        } else {
+            slotHandleIds.copyOf(slotHandleCount)
+        }
     }
 
-    private fun uploadTexture(slot: Int, bitmap: Bitmap) {
-        val width = bitmap.width
-        val height = bitmap.height
+    private fun addEmoteInstance(slot: Int, placement: EmotePlacement, motion: CommentMotion): Int? {
+        val state = emoteAtlasState ?: return null
+        if (placement.width <= 0f || placement.height <= 0f) return null
+        val result = state.acquire(placement.key)
+        val cell = result.cellIndex
+        val pageIndex = cell / state.cellsPerPage
+
+        while (emotePages.size <= pageIndex) {
+            val textureId = createEmptyPageTexture(pageSize)
+            val page = createDrawPage(DrawPage.Kind.EMOTE, textureId, null)
+            emotePages.add(page)
+        }
+        val page = emotePages[pageIndex]
+        if (result.isNew) {
+            uploadEmoteCell(page, cell, placement, state)
+        }
+
+        fillCommonInstanceFields(motion)
+        instanceScratch[InstanceList.OFFSET_DX] = placement.x
+        instanceScratch[InstanceList.OFFSET_DY] = placement.y
+        instanceScratch[InstanceList.OFFSET_WIDTH] = placement.width
+        instanceScratch[InstanceList.OFFSET_HEIGHT] = placement.height
+        state.copyUv(cell, instanceScratch, InstanceList.OFFSET_U0)
+
+        val handle = allocateHandle()
+        val index = page.instances.add(instanceScratch, handle)
+        handlePage[handle] = page
+        handleIndex[handle] = index
+        handleKey[handle] = placement.key
+        handleRegion[handle] = null
+        onInstanceAdded(page, index)
+        return handle
+    }
+
+    private fun fillCommonInstanceFields(motion: CommentMotion) {
+        instanceScratch[InstanceList.OFFSET_T0] = timeBase.relative(motion.startSec)
+        instanceScratch[InstanceList.OFFSET_START_X] = motion.startX.toFloat()
+        instanceScratch[InstanceList.OFFSET_SPEED] = motion.speedPxPerSec.toFloat()
+        instanceScratch[InstanceList.OFFSET_Y] = motion.y
+    }
+
+    private fun internalRemoveSlot(slot: Int) {
+        if (slot < 0 || slot >= slotHandles.size) return
+        val handles = slotHandles[slot] ?: return
+        slotHandles[slot] = null
+        for (i in handles.indices) {
+            removeHandle(handles[i])
+        }
+    }
+
+    private fun removeHandle(handle: Int) {
+        val page = handlePage[handle] ?: return
+        val index = handleIndex[handle]
+        if (index >= 0 && index < page.instances.count) {
+            val movedOwner = page.instances.removeAt(index)
+            if (movedOwner >= 0) {
+                handleIndex[movedOwner] = index
+            }
+            onInstanceRemoved(page, index, movedOwner >= 0)
+        }
+
+        if (page.kind == DrawPage.Kind.EMOTE) {
+            val key = handleKey[handle]
+            if (key != null) {
+                emoteAtlasState?.release(key)
+            }
+        } else {
+            val allocator = page.allocator
+            val region = handleRegion[handle]
+            if (allocator != null && region != null) {
+                allocator.free(region)
+                if (allocator.usedCount == 0) {
+                    // 最後の 1 ページは残す (コメントがまばらなとき、1 件ごとに 16MB のページを作り直さない)。
+                    // 全部消すのは clear() (一時停止・画面オフ) と release()。
+                    if (commentAtlasPages.size > 1) {
+                        deletePage(page)
+                    } else {
+                        allocator.reset()
+                    }
+                }
+            } else {
+                deletePage(page)
+            }
+        }
+
+        handlePage[handle] = null
+        handleIndex[handle] = -1
+        handleKey[handle] = null
+        handleRegion[handle] = null
+        releaseHandleId(handle)
+    }
+
+    private fun rebaseTimeTo(newBase: Double) {
+        if (timeBase.isInitialized) {
+            val delta = newBase - timeBase.baseSec
+            if (delta != 0.0) {
+                for (i in pages.indices) {
+                    val page = pages[i]
+                    if (page.instances.count > 0) {
+                        page.instances.rebaseTime(delta)
+                        page.needsFullUpload = true
+                    }
+                }
+            }
+        }
+        timeBase.setBase(newBase)
+    }
+
+    private fun internalClear() {
+        for (i in pages.indices) {
+            val page = pages[i]
+            deleteTexture(page.textureId)
+            deleteBuffer(page.vboId)
+            deleteVao(page.vaoId)
+        }
+        pages.clear()
+        commentAtlasPages.clear()
+        emotePages.clear()
+        resetCommentState()
+        emoteAtlasState?.clear()
+        timeBase.reset()
+    }
+
+    private fun resetCommentState() {
+        slotHandles = arrayOfNulls(0)
+        handlePage = arrayOfNulls(0)
+        handleIndex = IntArray(0)
+        handleKey = arrayOfNulls(0)
+        handleRegion = arrayOfNulls(0)
+        nextHandleId = 0
+        freeHandles = IntArray(32)
+        freeHandleCount = 0
+    }
+
+    private fun deletePage(page: DrawPage) {
+        pages.remove(page)
+        if (page.kind == DrawPage.Kind.COMMENT_ATLAS) {
+            commentAtlasPages.remove(page)
+        } else if (page.kind == DrawPage.Kind.EMOTE) {
+            emotePages.remove(page)
+        }
+        deleteTexture(page.textureId)
+        deleteBuffer(page.vboId)
+        deleteVao(page.vaoId)
+    }
+
+    private fun ensureSlotStorage(slot: Int) {
+        if (slot < slotHandles.size) return
+        var newSize = maxOf(16, slotHandles.size * 2)
+        while (newSize <= slot) newSize *= 2
+        slotHandles = slotHandles.copyOf(newSize)
+    }
+
+    private fun allocateHandle(): Int {
+        if (freeHandleCount > 0) {
+            return freeHandles[--freeHandleCount]
+        }
+        val handle = nextHandleId++
+        if (handle >= handlePage.size) {
+            var newSize = maxOf(16, handlePage.size * 2)
+            while (newSize <= handle) newSize *= 2
+            handlePage = handlePage.copyOf(newSize)
+            handleIndex = handleIndex.copyOf(newSize)
+            handleKey = handleKey.copyOf(newSize)
+            handleRegion = handleRegion.copyOf(newSize)
+            handleIndex.fill(-1, handle + 1, newSize)
+        }
+        return handle
+    }
+
+    private fun releaseHandleId(handle: Int) {
+        if (freeHandleCount == freeHandles.size) {
+            freeHandles = freeHandles.copyOf(maxOf(32, freeHandles.size * 2))
+        }
+        freeHandles[freeHandleCount++] = handle
+    }
+
+    // ---------------------------------------------------------------------
+    // テクスチャ・アトラス
+    // ---------------------------------------------------------------------
+
+    private fun createCommentAtlasPage(): DrawPage {
+        val textureId = createEmptyPageTexture(pageSize)
+        val allocator = ShelfAllocator(pageSize, pageSize, ATLAS_PADDING)
+        val page = createDrawPage(DrawPage.Kind.COMMENT_ATLAS, textureId, allocator)
+        commentAtlasPages.add(page)
+        return page
+    }
+
+    private fun createDrawPage(
+        kind: DrawPage.Kind,
+        textureId: Int,
+        allocator: ShelfAllocator?,
+    ): DrawPage {
+        GLES30.glGenBuffers(1, scratchId, 0)
+        val vboId = scratchId[0]
+        GLES30.glGenVertexArrays(1, scratchId, 0)
+        val vaoId = scratchId[0]
+        val page = DrawPage(kind, textureId, vaoId, vboId, allocator)
+
+        GLES30.glBindVertexArray(vaoId)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVboId)
+        GLES30.glEnableVertexAttribArray(ATTRIB_POSITION)
+        GLES30.glVertexAttribPointer(ATTRIB_POSITION, 2, GLES30.GL_FLOAT, false, 0, 0)
+        GLES30.glVertexAttribDivisor(ATTRIB_POSITION, 0)
+
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboId)
+        GLES30.glEnableVertexAttribArray(ATTRIB_MOTION)
+        GLES30.glVertexAttribPointer(
+            ATTRIB_MOTION, 4, GLES30.GL_FLOAT, false, InstanceList.STRIDE_BYTES, 0,
+        )
+        GLES30.glVertexAttribDivisor(ATTRIB_MOTION, 1)
+        GLES30.glEnableVertexAttribArray(ATTRIB_RECT)
+        GLES30.glVertexAttribPointer(
+            ATTRIB_RECT, 4, GLES30.GL_FLOAT, false, InstanceList.STRIDE_BYTES, 16,
+        )
+        GLES30.glVertexAttribDivisor(ATTRIB_RECT, 1)
+        GLES30.glEnableVertexAttribArray(ATTRIB_UV)
+        GLES30.glVertexAttribPointer(
+            ATTRIB_UV, 4, GLES30.GL_FLOAT, false, InstanceList.STRIDE_BYTES, 32,
+        )
+        GLES30.glVertexAttribDivisor(ATTRIB_UV, 1)
+        GLES30.glBindVertexArray(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+
+        pages.add(page)
+        return page
+    }
+
+    private fun createEmptyPageTexture(size: Int): Int {
         val id = nextTextureId()
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, id)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        configureTexture()
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_RGBA8,
+            size,
+            size,
+            0,
+            GLES30.GL_RGBA,
+            GLES30.GL_UNSIGNED_BYTE,
+            null,
+        )
+        return id
+    }
+
+    private fun createDedicatedTexture(bitmap: Bitmap): Int {
+        val id = nextTextureId()
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, id)
+        configureTexture()
         try {
             GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
         } finally {
             bitmap.recycle()
         }
-        if (debuggable) checkGlError("texImage2D")
-        textureIds[slot] = id
-        textureWidths[slot] = width
-        textureHeights[slot] = height
+        return id
+    }
+
+    private fun configureTexture() {
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+    }
+
+    private fun uploadTextRegion(page: DrawPage, region: ShelfAllocator.Region, bitmap: Bitmap) {
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, page.textureId)
+        try {
+            GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, region.x, region.y, bitmap)
+        } finally {
+            bitmap.recycle()
+        }
+        clearPadding(region)
+    }
+
+    /**
+     * [region] の周囲の余白を透明にする。領域の再利用で古い画素が余白に残り、線形補間でにじむのを防ぐ。
+     * 余白付きのビットマップを作り直すとコメントごとに CPU でのコピーとメモリ確保が起きるので、
+     * 細長い 4 本をゼロのバッファから直接書く。
+     */
+    private fun clearPadding(region: ShelfAllocator.Region) {
+        val p = ATLAS_PADDING
+        if (p <= 0) return
+        val outerW = region.width + 2 * p
+        val zeros = zeroBuffer(maxOf(outerW, region.height) * p * BYTES_PER_PIXEL)
+        val target = GLES30.GL_TEXTURE_2D
+        val format = GLES30.GL_RGBA
+        val type = GLES30.GL_UNSIGNED_BYTE
+        GLES30.glTexSubImage2D(target, 0, region.x - p, region.y - p, outerW, p, format, type, zeros)
+        zeros.position(0)
+        GLES30.glTexSubImage2D(target, 0, region.x - p, region.y + region.height, outerW, p, format, type, zeros)
+        zeros.position(0)
+        GLES30.glTexSubImage2D(target, 0, region.x - p, region.y, p, region.height, format, type, zeros)
+        zeros.position(0)
+        GLES30.glTexSubImage2D(target, 0, region.x + region.width, region.y, p, region.height, format, type, zeros)
+    }
+
+    private fun zeroBuffer(bytes: Int): ByteBuffer {
+        val existing = zeroUploadBuffer
+        if (existing != null && existing.capacity() >= bytes) {
+            existing.position(0)
+            return existing
+        }
+        // allocateDirect の中身は 0 で初期化される。以後は書き込まないので 0 のまま使い回せる。
+        val buffer = ByteBuffer.allocateDirect(maxOf(bytes, pageSize * ATLAS_PADDING * BYTES_PER_PIXEL))
+            .order(ByteOrder.nativeOrder())
+        zeroUploadBuffer = buffer
+        return buffer
+    }
+
+    private fun uploadEmoteCell(
+        page: DrawPage,
+        cellIndex: Int,
+        placement: EmotePlacement,
+        state: EmoteAtlasState,
+    ) {
+        val source = placement.image
+        val srcW = source.width
+        val srcH = source.height
+        if (srcW <= 0 || srcH <= 0) return
+        val cellSize = state.cellSizePx
+        val padding = state.paddingPx
+        val inner = EmoteAtlasState.innerContentSize(cellSize, padding)
+        // 拡大はしない。小さい解像度を CPU で拡大してから GPU で縮小すると、ぼやけてちらつく。
+        val scale = minOf(1f, inner.toFloat() / srcW, inner.toFloat() / srcH)
+        val dstW = max(1, (srcW * scale).toInt()).coerceAtMost(inner)
+        val dstH = max(1, (srcH * scale).toInt()).coerceAtMost(inner)
+
+        val cellBitmap = Bitmap.createBitmap(cellSize, cellSize, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(cellBitmap)
+        val dstRect = RectF(
+            padding.toFloat(),
+            padding.toFloat(),
+            (padding + dstW).toFloat(),
+            (padding + dstH).toFloat(),
+        )
+        canvas.drawBitmap(source, null, dstRect, emoteUploadPaint)
+
+        val local = cellIndex % state.cellsPerPage
+        val col = local % state.cellsPerRow
+        val row = local / state.cellsPerRow
+        val cellX = col * cellSize
+        val cellY = row * cellSize
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, page.textureId)
+        try {
+            GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, cellX, cellY, cellBitmap)
+        } finally {
+            cellBitmap.recycle()
+        }
+
+        val pageExtent = state.pageSizePx.toFloat()
+        state.setUv(
+            cellIndex,
+            (cellX + padding) / pageExtent,
+            (cellY + padding) / pageExtent,
+            (cellX + padding + dstW) / pageExtent,
+            (cellY + padding + dstH) / pageExtent,
+        )
+    }
+
+    // ---------------------------------------------------------------------
+    // インスタンスバッファ
+    // ---------------------------------------------------------------------
+
+    private fun onInstanceAdded(page: DrawPage, index: Int) {
+        if (!canUseGl() || page.needsFullUpload) return
+        if (page.instances.count > page.gpuCapacity) {
+            uploadAllInstances(page)
+        } else {
+            uploadSingleInstance(page, index)
+        }
+    }
+
+    private fun onInstanceRemoved(page: DrawPage, changedIndex: Int, moved: Boolean) {
+        if (!canUseGl() || page.needsFullUpload) return
+        if (moved && changedIndex < page.instances.count) {
+            uploadSingleInstance(page, changedIndex)
+        }
+    }
+
+    private fun ensureUploadCapacity(floats: Int) {
+        val bytes = floats * 4
+        val existing = uploadBuffer
+        if (existing != null && existing.capacity() >= bytes) return
+        var capacity = maxOf(256, existing?.capacity()?.times(2) ?: 0)
+        while (capacity < bytes) capacity *= 2
+        val buffer = ByteBuffer.allocateDirect(capacity).order(ByteOrder.nativeOrder())
+        uploadBuffer = buffer
+        uploadFloatBuffer = buffer.asFloatBuffer()
+    }
+
+    private fun uploadSingleInstance(page: DrawPage, index: Int) {
+        ensureUploadCapacity(InstanceList.STRIDE)
+        val buffer = uploadBuffer!!
+        val floats = uploadFloatBuffer!!
+        buffer.clear()
+        floats.clear()
+        floats.put(page.instances.data, index * InstanceList.STRIDE, InstanceList.STRIDE)
+        buffer.limit(InstanceList.STRIDE_BYTES)
+        buffer.position(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, page.vboId)
+        GLES30.glBufferSubData(
+            GLES30.GL_ARRAY_BUFFER,
+            index * InstanceList.STRIDE_BYTES,
+            InstanceList.STRIDE_BYTES,
+            buffer,
+        )
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+    }
+
+    private fun uploadAllInstances(page: DrawPage) {
+        val count = page.instances.count
+        page.needsFullUpload = false
+        if (count <= 0) return
+        val floatsCount = count * InstanceList.STRIDE
+        ensureUploadCapacity(floatsCount)
+        val buffer = uploadBuffer!!
+        val floats = uploadFloatBuffer!!
+        buffer.clear()
+        floats.clear()
+        floats.put(page.instances.data, 0, floatsCount)
+        val byteCount = floatsCount * 4
+        buffer.limit(byteCount)
+        buffer.position(0)
+
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, page.vboId)
+        if (page.gpuCapacity < count) {
+            val newCapacity = maxOf(
+                INITIAL_PAGE_INSTANCE_CAPACITY,
+                count,
+                if (page.gpuCapacity > 0) page.gpuCapacity * 2 else 0,
+            )
+            GLES30.glBufferData(
+                GLES30.GL_ARRAY_BUFFER,
+                newCapacity * InstanceList.STRIDE_BYTES,
+                null,
+                GLES30.GL_DYNAMIC_DRAW,
+            )
+            page.gpuCapacity = newCapacity
+        }
+        GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, byteCount, buffer)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+    }
+
+    // ---------------------------------------------------------------------
+    // 保留操作・削除
+    // ---------------------------------------------------------------------
+
+    private fun dropPendingOps() {
+        while (pendingOps.isNotEmpty()) {
+            val op = pendingOps.removeFirst()
+            if (op is PendingOp.Add) {
+                op.comment.textBitmap?.recycle()
+            }
+        }
+    }
+
+    private fun flushPendingOps() {
+        while (pendingOps.isNotEmpty() && canUseGl()) {
+            val op = pendingOps.removeFirst()
+            when (op) {
+                is PendingOp.Add -> internalAdd(op.slot, op.comment, op.motion)
+                is PendingOp.Remove -> internalRemoveSlot(op.slot)
+            }
+        }
     }
 
     private fun nextTextureId(): Int {
@@ -724,39 +1319,76 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
 
     private fun deleteTexture(id: Int) {
         if (id == 0) return
-        if (contextCurrent && glResourcesCreated) {
-            scratchId[0] = id
-            GLES30.glDeleteTextures(1, scratchId, 0)
+        if (canUseGl()) {
+            deleteGlObjectNow(TEXTURE, id)
         } else {
-            if (pendingDeleteCount == pendingDeleteIds.size) {
-                pendingDeleteIds = pendingDeleteIds.copyOf(maxOf(8, pendingDeleteIds.size * 2))
+            if (pendingDeleteTextureCount == pendingDeleteTextures.size) {
+                pendingDeleteTextures = pendingDeleteTextures.copyOf(
+                    maxOf(8, pendingDeleteTextures.size * 2),
+                )
             }
-            pendingDeleteIds[pendingDeleteCount++] = id
+            pendingDeleteTextures[pendingDeleteTextureCount++] = id
+        }
+    }
+
+    private fun deleteBuffer(id: Int) {
+        if (id == 0) return
+        if (canUseGl()) {
+            deleteGlObjectNow(BUFFER, id)
+        } else {
+            if (pendingDeleteBufferCount == pendingDeleteBuffers.size) {
+                pendingDeleteBuffers = pendingDeleteBuffers.copyOf(
+                    maxOf(8, pendingDeleteBuffers.size * 2),
+                )
+            }
+            pendingDeleteBuffers[pendingDeleteBufferCount++] = id
+        }
+    }
+
+    private fun deleteVao(id: Int) {
+        if (id == 0) return
+        if (canUseGl()) {
+            deleteGlObjectNow(VAO, id)
+        } else {
+            if (pendingDeleteVaoCount == pendingDeleteVaos.size) {
+                pendingDeleteVaos = pendingDeleteVaos.copyOf(
+                    maxOf(8, pendingDeleteVaos.size * 2),
+                )
+            }
+            pendingDeleteVaos[pendingDeleteVaoCount++] = id
+        }
+    }
+
+    private fun deleteGlObjectNow(kind: Int, id: Int) {
+        if (id == 0) return
+        scratchId[0] = id
+        when (kind) {
+            TEXTURE -> GLES30.glDeleteTextures(1, scratchId, 0)
+            BUFFER -> GLES30.glDeleteBuffers(1, scratchId, 0)
+            VAO -> GLES30.glDeleteVertexArrays(1, scratchId, 0)
         }
     }
 
     private fun flushPendingDeletes() {
-        if (!contextCurrent || !glResourcesCreated || pendingDeleteCount == 0) return
-        for (i in 0 until pendingDeleteCount) {
-            scratchId[0] = pendingDeleteIds[i]
-            GLES30.glDeleteTextures(1, scratchId, 0)
-        }
-        pendingDeleteCount = 0
-    }
-
-    private fun flushPendingBitmaps() {
-        if (!contextCurrent || !glResourcesCreated || pendingBitmapCount == 0) return
-        for (i in pendingBitmaps.indices) {
-            val bitmap = pendingBitmaps[i] ?: continue
-            pendingBitmaps[i] = null
-            val existing = textureIds[i]
-            if (existing != 0) {
-                deleteTexture(existing)
-                textureIds[i] = 0
+        if (!canUseGl()) return
+        if (pendingDeleteTextureCount > 0) {
+            for (i in 0 until pendingDeleteTextureCount) {
+                deleteGlObjectNow(TEXTURE, pendingDeleteTextures[i])
             }
-            uploadTexture(i, bitmap)
+            pendingDeleteTextureCount = 0
         }
-        pendingBitmapCount = 0
+        if (pendingDeleteBufferCount > 0) {
+            for (i in 0 until pendingDeleteBufferCount) {
+                deleteGlObjectNow(BUFFER, pendingDeleteBuffers[i])
+            }
+            pendingDeleteBufferCount = 0
+        }
+        if (pendingDeleteVaoCount > 0) {
+            for (i in 0 until pendingDeleteVaoCount) {
+                deleteGlObjectNow(VAO, pendingDeleteVaos[i])
+            }
+            pendingDeleteVaoCount = 0
+        }
     }
 
     private fun applyFrameRate(surface: Surface, fps: Int) {
@@ -774,28 +1406,51 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
     private companion object {
         const val TAG = "GlCommentRenderer"
         const val EGL_OPENGL_ES3_BIT_KHR = 0x40
-        const val ATTRIB_POSITION = 0
         const val DESTROY_TIMEOUT_MS = 1000L
+        const val NANOS_PER_SECOND: Double = 1_000_000_000.0
+        const val ATLAS_PADDING = 1
+        const val BYTES_PER_PIXEL = 4
+        const val MAX_PAGE_SIZE = 2048
+        const val DEFAULT_PAGE_SIZE = 2048
+        const val INITIAL_PAGE_INSTANCE_CAPACITY = 16
+
+        const val ATTRIB_POSITION = 0
+        const val ATTRIB_MOTION = 1
+        const val ATTRIB_RECT = 2
+        const val ATTRIB_UV = 3
+
+        const val TEXTURE = 0
+        const val BUFFER = 1
+        const val VAO = 2
+
         val EGL_NONE_ATTRIBS = intArrayOf(EGL14.EGL_NONE)
 
         const val VERTEX_SHADER_SOURCE = """#version 300 es
-in vec2 aUnitPos;
-uniform vec4 uRect; // left, top, right, bottom (clip space)
-out vec2 vTexCoord;
+layout(location = 0) in vec2 aUnitPos;
+layout(location = 1) in vec4 aMotion; // t0Rel, startX, speed, y
+layout(location = 2) in vec4 aRect;   // dx, dy, width, height
+layout(location = 3) in vec4 aUv;     // u0, v0, u1, v1
+uniform float uTime;
+uniform vec2 uViewport;
+out vec2 vUv;
 void main() {
-    vec2 clip = mix(uRect.xy, uRect.zw, aUnitPos);
+    float left = aMotion.y - aMotion.z * (uTime - aMotion.x) + aRect.x;
+    float top = aMotion.w + aRect.y;
+    vec2 pixel = vec2(left + aUnitPos.x * aRect.z, top + aUnitPos.y * aRect.w);
+    vec2 clip = vec2(pixel.x / uViewport.x * 2.0 - 1.0, 1.0 - pixel.y / uViewport.y * 2.0);
     gl_Position = vec4(clip, 0.0, 1.0);
-    vTexCoord = aUnitPos;
+    vUv = mix(aUv.xy, aUv.zw, aUnitPos);
 }
 """
 
         const val FRAGMENT_SHADER_SOURCE = """#version 300 es
-precision mediump float;
+// UV は 2048px のページで 1 テクセル未満の精度が要るので highp (mediump だと端末により 1 テクセルずれる)。
+precision highp float;
 uniform sampler2D uTex;
-in vec2 vTexCoord;
+in vec2 vUv;
 out vec4 outColor;
 void main() {
-    outColor = texture(uTex, vTexCoord);
+    outColor = texture(uTex, vUv);
 }
 """
 

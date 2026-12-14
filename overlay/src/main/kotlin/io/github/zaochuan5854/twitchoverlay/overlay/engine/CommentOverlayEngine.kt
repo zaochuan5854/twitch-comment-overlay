@@ -1,6 +1,5 @@
 package io.github.zaochuan5854.twitchoverlay.overlay.engine
 
-import android.graphics.Bitmap
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -10,10 +9,11 @@ import android.view.View
 import io.github.zaochuan5854.twitchoverlay.danmaku.DanmakuField
 import io.github.zaochuan5854.twitchoverlay.danmaku.FieldConfig
 import io.github.zaochuan5854.twitchoverlay.overlay.OverlaySettings
+import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentMotion
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentRasterizer
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentRenderer
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentStyle
-import io.github.zaochuan5854.twitchoverlay.overlay.render.FrameSnapshot
+import io.github.zaochuan5854.twitchoverlay.overlay.render.RasterizedComment
 import io.github.zaochuan5854.twitchoverlay.twitch.chat.ChatMessage
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
@@ -81,8 +81,6 @@ class CommentOverlayEngine(
         capacity = MAX_CAPACITY,
         config = FieldConfig(1f, 1f, currentSettings.durationSec.toDouble()),
     )
-    private val snapshot = FrameSnapshot(MAX_CAPACITY)
-    private var snapshotSize = 0
     private var hasValidSize = false
     private var fieldWidthPx = 0
     private var fieldHeightPx = 0
@@ -90,15 +88,6 @@ class CommentOverlayEngine(
     private var appliedFps = currentSettings.fps
     private var frameLoopRunning = false
     private var lastDrawnFrameTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS
-
-    // フレームごとにメモリを確保しないよう、ラムダはフィールドに 1 つだけ作って使い回す。
-    private val activeCollector: (slot: Int, x: Float, y: Float) -> Unit = { slot, x, y ->
-        val index = snapshotSize
-        snapshot.slots[index] = slot
-        snapshot.xs[index] = x
-        snapshot.ys[index] = y
-        snapshotSize = index + 1
-    }
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         onFrame(frameTimeNanos)
@@ -229,7 +218,7 @@ class CommentOverlayEngine(
             outlineColorArgb = settings.outlineColorArgb,
             showEmotes = settings.showEmotes,
         )
-        val bitmap: Bitmap = try {
+        val comment: RasterizedComment = try {
             rasterizeMutex.withLock { rasterizer.rasterize(message, style) } ?: return
         } catch (e: CancellationException) {
             throw e
@@ -243,16 +232,21 @@ class CommentOverlayEngine(
             released ||
             generation != activeGeneration.get()
         ) {
-            bitmap.recycle()
+            recycleTextBitmap(comment)
             return
         }
 
         val posted = engineHandler.post {
-            onBitmapReady(generation, bitmap)
+            onCommentReady(generation, comment)
         }
         if (!posted) {
-            bitmap.recycle()
+            recycleTextBitmap(comment)
         }
+    }
+
+    /** コメントを捨てる。textBitmap だけを解放し、エモート画像はキャッシュと共有なので触らない。 */
+    private fun recycleTextBitmap(comment: RasterizedComment) {
+        comment.textBitmap?.recycle()
     }
 
     // --- エンジンスレッド ---
@@ -311,25 +305,31 @@ class CommentOverlayEngine(
         }
     }
 
-    private fun onBitmapReady(generation: Long, bitmap: Bitmap) {
+    private fun onCommentReady(generation: Long, comment: RasterizedComment) {
         if (released || !renderingEnabled || generation != activeGeneration.get() || !hasValidSize) {
-            bitmap.recycle()
+            recycleTextBitmap(comment)
             return
         }
         val nowSec = EngineMath.nanosToSeconds(System.nanoTime())
         field.evictExpired(nowSec)
         activeCount = field.activeCount
         if (activeCount >= currentSettings.maxComments) {
-            bitmap.recycle()
+            recycleTextBitmap(comment)
             return
         }
-        val slot = field.place(nowSec, bitmap.width.toFloat(), bitmap.height.toFloat())
+        val slot = field.place(nowSec, comment.width.toFloat(), comment.height.toFloat())
         if (slot == null) {
-            bitmap.recycle()
+            recycleTextBitmap(comment)
             return
         }
         activeCount = field.activeCount
-        renderer.addComment(slot, bitmap)
+        val motion = CommentMotion(
+            startSec = field.startSecOf(slot),
+            startX = field.startXOf(slot),
+            speedPxPerSec = field.speedOf(slot),
+            y = field.yOf(slot),
+        )
+        renderer.addComment(slot, comment, motion)
         if (!frameLoopRunning) {
             startFrameLoop()
         }
@@ -374,14 +374,9 @@ class CommentOverlayEngine(
         val nowSec = EngineMath.nanosToSeconds(frameTimeNanos)
         field.evictExpired(nowSec)
         activeCount = field.activeCount
+        renderer.drawFrame(frameTimeNanos)
 
-        snapshotSize = 0
-        field.forEachActive(nowSec, activeCollector)
-        snapshot.count = snapshotSize
-        snapshot.frameTimeNanos = frameTimeNanos
-        renderer.drawFrame(snapshot)
-
-        if (snapshotSize == 0) {
+        if (field.activeCount == 0) {
             // 最後のフレームを描いたら、次のコールバックを登録せずループを止める。
             frameLoopRunning = false
             lastDrawnFrameTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS

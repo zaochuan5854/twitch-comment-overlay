@@ -62,7 +62,11 @@ internal class EmoteImageStore(
     }
 
     private fun decodeAndCache(key: String, bytes: ByteArray): Bitmap? {
-        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        // GL の GLUtils でアップロードできるよう、通常の (HARDWARE ではない) ARGB_8888 でデコードする。
+        val options = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
         memoryCache.put(key, bitmap)
         return bitmap
     }
