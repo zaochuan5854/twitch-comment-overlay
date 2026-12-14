@@ -246,3 +246,5 @@ P1、P2、P3 は互いに独立しているので並列で進められる。
 - `:twitch` `search/ChannelSearch.kt`: チャンネル検索のインターフェースと結果の型
 - `:overlay` `OverlaySettings.kt`、`OverlaySettingsStore.kt`: 設定の型と保存先 (DataStore)
 - `:overlay` `OverlayController.kt`: アプリからオーバーレイを起動・停止する入口、権限の補助関数
+- `:overlay` `render/CommentRenderer.kt`: 描画の実装 (GL / Canvas) が満たすインターフェースと、1 フレーム分の位置 (`FrameSnapshot`)。スレッドの約束は KDoc
+- `:overlay` `render/CommentRasterizer.kt`: コメントのビットマップ化のインターフェースと見た目 (`CommentStyle`)
