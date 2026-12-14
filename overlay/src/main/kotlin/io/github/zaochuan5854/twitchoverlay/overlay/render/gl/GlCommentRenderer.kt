@@ -129,7 +129,7 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
     private var uploadBuffer: ByteBuffer? = null
     private var uploadFloatBuffer: FloatBuffer? = null
     private val emoteUploadPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val textUploadRect = RectF()
+    private var zeroUploadBuffer: ByteBuffer? = null
 
     private class DrawPage(
         val kind: Kind,
@@ -915,7 +915,13 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
             if (allocator != null && region != null) {
                 allocator.free(region)
                 if (allocator.usedCount == 0) {
-                    deletePage(page)
+                    // 最後の 1 ページは残す (コメントがまばらなとき、1 件ごとに 16MB のページを作り直さない)。
+                    // 全部消すのは clear() (一時停止・画面オフ) と release()。
+                    if (commentAtlasPages.size > 1) {
+                        deletePage(page)
+                    } else {
+                        allocator.reset()
+                    }
                 }
             } else {
                 deletePage(page)
@@ -1104,34 +1110,48 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
     }
 
     private fun uploadTextRegion(page: DrawPage, region: ShelfAllocator.Region, bitmap: Bitmap) {
-        val w = bitmap.width
-        val h = bitmap.height
-        val padded = Bitmap.createBitmap(
-            w + 2 * ATLAS_PADDING,
-            h + 2 * ATLAS_PADDING,
-            Bitmap.Config.ARGB_8888,
-        )
-        val canvas = Canvas(padded)
-        textUploadRect.set(
-            ATLAS_PADDING.toFloat(),
-            ATLAS_PADDING.toFloat(),
-            (ATLAS_PADDING + w).toFloat(),
-            (ATLAS_PADDING + h).toFloat(),
-        )
-        canvas.drawBitmap(bitmap, null, textUploadRect, null)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, page.textureId)
         try {
-            GLUtils.texSubImage2D(
-                GLES30.GL_TEXTURE_2D,
-                0,
-                region.x - ATLAS_PADDING,
-                region.y - ATLAS_PADDING,
-                padded,
-            )
+            GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, region.x, region.y, bitmap)
         } finally {
-            padded.recycle()
             bitmap.recycle()
         }
+        clearPadding(region)
+    }
+
+    /**
+     * [region] の周囲の余白を透明にする。領域の再利用で古い画素が余白に残り、線形補間でにじむのを防ぐ。
+     * 余白付きのビットマップを作り直すとコメントごとに CPU でのコピーとメモリ確保が起きるので、
+     * 細長い 4 本をゼロのバッファから直接書く。
+     */
+    private fun clearPadding(region: ShelfAllocator.Region) {
+        val p = ATLAS_PADDING
+        if (p <= 0) return
+        val outerW = region.width + 2 * p
+        val zeros = zeroBuffer(maxOf(outerW, region.height) * p * BYTES_PER_PIXEL)
+        val target = GLES30.GL_TEXTURE_2D
+        val format = GLES30.GL_RGBA
+        val type = GLES30.GL_UNSIGNED_BYTE
+        GLES30.glTexSubImage2D(target, 0, region.x - p, region.y - p, outerW, p, format, type, zeros)
+        zeros.position(0)
+        GLES30.glTexSubImage2D(target, 0, region.x - p, region.y + region.height, outerW, p, format, type, zeros)
+        zeros.position(0)
+        GLES30.glTexSubImage2D(target, 0, region.x - p, region.y, p, region.height, format, type, zeros)
+        zeros.position(0)
+        GLES30.glTexSubImage2D(target, 0, region.x + region.width, region.y, p, region.height, format, type, zeros)
+    }
+
+    private fun zeroBuffer(bytes: Int): ByteBuffer {
+        val existing = zeroUploadBuffer
+        if (existing != null && existing.capacity() >= bytes) {
+            existing.position(0)
+            return existing
+        }
+        // allocateDirect の中身は 0 で初期化される。以後は書き込まないので 0 のまま使い回せる。
+        val buffer = ByteBuffer.allocateDirect(maxOf(bytes, pageSize * ATLAS_PADDING * BYTES_PER_PIXEL))
+            .order(ByteOrder.nativeOrder())
+        zeroUploadBuffer = buffer
+        return buffer
     }
 
     private fun uploadEmoteCell(
@@ -1147,7 +1167,8 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         val cellSize = state.cellSizePx
         val padding = state.paddingPx
         val inner = EmoteAtlasState.innerContentSize(cellSize, padding)
-        val scale = minOf(inner.toFloat() / srcW, inner.toFloat() / srcH)
+        // 拡大はしない。小さい解像度を CPU で拡大してから GPU で縮小すると、ぼやけてちらつく。
+        val scale = minOf(1f, inner.toFloat() / srcW, inner.toFloat() / srcH)
         val dstW = max(1, (srcW * scale).toInt()).coerceAtMost(inner)
         val dstH = max(1, (srcH * scale).toInt()).coerceAtMost(inner)
 
@@ -1388,6 +1409,7 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         const val DESTROY_TIMEOUT_MS = 1000L
         const val NANOS_PER_SECOND: Double = 1_000_000_000.0
         const val ATLAS_PADDING = 1
+        const val BYTES_PER_PIXEL = 4
         const val MAX_PAGE_SIZE = 2048
         const val DEFAULT_PAGE_SIZE = 2048
         const val INITIAL_PAGE_INSTANCE_CAPACITY = 16
@@ -1422,7 +1444,8 @@ void main() {
 """
 
         const val FRAGMENT_SHADER_SOURCE = """#version 300 es
-precision mediump float;
+// UV は 2048px のページで 1 テクセル未満の精度が要るので highp (mediump だと端末により 1 テクセルずれる)。
+precision highp float;
 uniform sampler2D uTex;
 in vec2 vUv;
 out vec4 outColor;

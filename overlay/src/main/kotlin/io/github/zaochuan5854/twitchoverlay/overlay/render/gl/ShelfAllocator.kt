@@ -113,6 +113,15 @@ internal class ShelfAllocator(
         addFree(boxX, boxY, boxW, boxH)
     }
 
+    /** すべての割り当てを捨てて空のページに戻す (空き矩形の断片化も解消する)。 */
+    fun reset() {
+        freeRects.clear()
+        shelfY = 0
+        shelfHeight = 0
+        shelfX = 0
+        usedCount = 0
+    }
+
     private fun splitRemainder(r: FreeRect, bw: Int, bh: Int) {
         val remW = r.w - bw
         val remH = r.h - bh

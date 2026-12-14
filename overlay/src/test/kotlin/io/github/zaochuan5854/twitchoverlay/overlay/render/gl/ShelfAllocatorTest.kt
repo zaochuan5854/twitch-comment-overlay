@@ -125,4 +125,20 @@ class ShelfAllocatorTest {
         allocator.free(r)
         assertEquals(0, allocator.usedCount)
     }
+
+    @Test
+    fun resetReturnsToEmptyPage() {
+        val allocator = ShelfAllocator(100, 100, padding = 1)
+        // 断片化させる: 幅の違う矩形を詰めてから飛び飛びに解放する。
+        val regions = (1..8).map { allocator.allocate(10 + it, 20)!! }
+        regions.filterIndexed { i, _ -> i % 2 == 0 }.forEach { allocator.free(it) }
+        assertNull(allocator.allocate(98, 98))
+
+        allocator.reset()
+        assertEquals(0, allocator.usedCount)
+        val full = allocator.allocate(98, 98)
+        assertNotNull(full)
+        assertEquals(1, full!!.x)
+        assertEquals(1, full.y)
+    }
 }
