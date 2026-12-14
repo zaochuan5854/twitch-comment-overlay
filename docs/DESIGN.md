@@ -1,0 +1,234 @@
+# 設計書: Twitch コメントオーバーレイ (Android)
+
+Twitch 配信のチャットコメントを、Android のオーバーレイウィンドウ上にニコニコ動画風に流すアプリ。
+**最優先要件は低消費電力**。Flutter 版は消費電力が大きく実用に耐えなかったため、Kotlin ネイティブで作り直す。
+
+## 1. 要件
+
+### 機能
+- 1 チャンネルのチャットを受信し、コメントを右から左へ流す。閲覧専用 (投稿しない、ログインしない)。
+- ユーザー名は表示しない。
+- Twitch エモート (スタンプ) は文中にインライン画像として表示する (設定で非表示可)。
+- チャンネルは配信者名の検索から選ぶ。配信中を上位に表示し、タップで開始する。
+- 通知から一時停止・停止できる。
+
+### 設定項目
+
+| 項目 | 範囲 | 初期値 |
+| --- | --- | --- |
+| 流れる時間 D (画面を横切る秒数) | 2〜10 秒 | 4 秒 |
+| fps | 30 / 60 / 90 / 120 | 60 |
+| 文字サイズ | sp 指定 | 画面高さで約 12 段になるサイズ |
+| 表示範囲 (画面上端から何 % まで) | 10〜100 % | 100 % |
+| 最大同時表示数 | 10〜300 | 50 |
+| エモート表示 | ON / OFF | ON |
+
+- 設定変更は、変更後に到着したコメントから反映する (流れているコメントはそのまま流れきる)。
+- 設定は Jetpack DataStore (Preferences) に保存する。
+
+### 非機能
+- 公開ストアには出さない。GitHub Actions でタグ push 時に署名済み APK を GitHub Release に添付する。
+- minSdk 30 / targetSdk 36 / compileSdk 36。
+- デバッグ・計測は XIG05 のみ (AGENTS.md 参照)。
+
+## 2. 省電力の原則
+
+1. **描画しない時間を最大化する**: 表示中のコメントが 0 件なら描画ループを完全に止める。
+2. **フレームレートを上限で抑える**: 設定 fps (初期 60) を `Surface.setFrameRate` 等で OS に伝え、120Hz 駆動を避ける。
+3. **1 フレームの仕事を最小にする**: コメントは到着時に 1 回だけビットマップ化する。毎フレームは位置を計算してテクスチャを置くだけ。毎フレームのテキストレイアウト、メモリ確保、リストコピーは禁止。
+4. **合成コストを下げる**: オーバーレイウィンドウの高さを表示範囲に合わせて縮める。
+5. **UI スレッドを使わない**: 受信・配置計算・描画はワーカースレッドで行う。
+
+## 3. モジュール構成
+
+```
+:app            Android アプリ。設定画面とチャンネル検索 (Jetpack Compose)、権限取得、サービスの起動
+:overlay        Android ライブラリ。前面サービス、オーバーレイウィンドウ、コメントのビットマップ化、描画
+:twitch         純 Kotlin (JVM)。チャット受信 (IRC over WebSocket)、IRC パーサ、チャンネル検索 (GQL)
+:danmaku-core   純 Kotlin (JVM)。コメント配置計算、アクティブコメント管理
+```
+
+- `:twitch` と `:danmaku-core` は Android に依存しない。JVM の単体テストで検証する。
+- 依存ライブラリは最小限にする: OkHttp (WebSocket/HTTP)、kotlinx.coroutines、kotlinx.serialization (JSON)、AndroidX (Compose, DataStore)。
+
+### データの流れとスレッド
+
+```
+[OkHttp WS スレッド] IRC 行 → パース → ChatMessage
+        │
+        ▼
+[ラスタライズ用ワーカー (1 本)] テキストとエモートを Bitmap にし、幅と高さを確定
+        │  (Handler / キュー)
+        ▼
+[描画スレッド (HandlerThread + Choreographer)]
+    配置計算 (danmaku-core) → アクティブコメントに登録 → 毎 vsync で位置を計算して描画
+    アクティブが 0 件になったら 1 回クリアしてループ停止
+```
+
+- 配置計算の状態は描画スレッドだけが所有する。ロック不要。
+
+## 4. Twitch チャット受信 (:twitch)
+
+- 接続先: `wss://irc-ws.chat.twitch.tv:443`
+- 匿名ログイン:
+  ```
+  CAP REQ :twitch.tv/tags twitch.tv/commands
+  PASS SCHMOOPIIE
+  NICK justinfan<ランダムな数字>
+  JOIN #<channel_login (小文字)>
+  ```
+- 処理するコマンド:
+  - `PRIVMSG`: コメントとして流す。
+  - `PING`: `PONG` をすぐ返す。
+  - `RECONNECT`: 再接続する。
+  - それ以外 (`CLEARCHAT`、`CLEARMSG`、`USERNOTICE` など) は当面無視する。
+- 1 つの WebSocket フレームに複数行 (`\r\n` 区切り) が入ることがある。
+- IRCv3 タグをパースする。`emotes` タグの書式: `emotes=25:0-4,12-16/1902:6-10`。
+  - **位置は Unicode コードポイント単位** (UTF-16 の char 単位ではない)。絵文字を含む文で位置がずれないよう注意する。
+  - タグ値のエスケープ (`\s`→空白、`\:`→`;`、`\\`→`\`、`\r`、`\n`) を戻す。
+- 受信モデル: `ChatMessage(id: String, text: String, emotes: List<EmoteRange>)`。`EmoteRange(id, start, endInclusive)` (コードポイント単位)。
+- 再接続: 指数バックオフ (1, 2, 4 … 最大 60 秒、ジッタあり)。
+- エモート画像: `https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/{1.0|2.0|3.0}`。画像の取得とキャッシュは `:overlay` で行う。
+
+## 5. チャンネル検索 (:twitch)
+
+非公式の Twitch GQL を使う (ログイン不要)。公式 API ではないため、予告なく使えなくなる可能性がある。
+
+- `ChannelSearch` インターフェースを用意し、GQL 実装を標準にする。将来、公式 Helix API の実装に差し替えられるようにする。
+- リクエスト:
+  - `POST https://gql.twitch.tv/gql`
+  - ヘッダ: `Client-ID: kimne78kx3ncx6brgo4mv6wki5h1ko`、`Content-Type: application/json`
+  - ボディ:
+    ```json
+    [{
+      "operationName": "SearchResultsPage_SearchResults",
+      "variables": {"userQuery": "<入力>", "platform": "web"},
+      "query": "query SearchResultsPage_SearchResults($userQuery: String!, $platform: String!) { searchFor(userQuery: $userQuery, platform: $platform) { channels { edges { item { ... on User { id login displayName profileImageURL(width: 70) stream { id type viewersCount title game { displayName } } } } } } } }"
+    }]
+    ```
+- レスポンス: `[0].data.searchFor.channels.edges[].item`。`stream` が null なら配信していない。`errors` を含む場合は失敗として扱う。
+- 並び順: 配信中 (視聴者数の降順) → 配信していないチャンネル (API の順)。
+- 呼び出しは入力が 300ms 止まったときだけ行う。定期的な問い合わせはしない。
+- 検索に失敗したときは、エラーを表示し、チャンネル名の直接入力で開始できるようにする。最近見たチャンネルの履歴を保存して表示する。
+
+## 6. コメント配置計算 (:danmaku-core)
+
+方針: **重なってもよいが、なるべく重ならない**。縦位置は連続的に扱う (固定の段にはしない)。
+
+### 記号
+- `W`: 表示領域の幅 (px)
+- `H`: 表示領域の高さ (px) = 画面高さ × 表示範囲 %
+- `D`: 流れる時間 (秒)
+- コメント i: 開始時刻 `t_i`、幅 `w_i`、高さ `h_i`、縦位置 `y_i` (上端)
+- 速さ `v_i = (W + w_i) / D`
+- 左端の x 座標 `x_i(t) = W − v_i·(t − t_i)`
+- 終了時刻 `e_i = t_i + D` (この時刻に右端が x=0 に達する)
+
+### 2 つのコメントが横方向に重なる時間
+新しいコメント B (開始 `t_B` = 現在時刻) と既存のコメント A について:
+
+- `d(t) = x_B(t) − x_A(t) = (v_A − v_B)·t + (v_B·t_B − v_A·t_A)` (t の一次式)
+- 横方向に重なる条件は `−w_B < d(t) < w_A`
+- この条件を満たす t の区間を解析的に求め、`[t_B, min(e_A, e_B)]` と交差させる。その長さを `T_AB` (秒) とする。
+- `v_A = v_B` のときは `d` が定数なので、条件を満たせば区間全体、満たさなければ 0。
+
+### コスト
+候補の縦位置 y について:
+
+```
+cost(y) = Σ_A (T_AB / D) × (縦の重なり量(A, [y, y+h_B]) / h_B)
+```
+
+- 候補 y は `0, h_B/4, 2·h_B/4, …` のうち `y + h_B ≤ H` を満たすもの。
+- コストが最小の候補を選ぶ。同点 (ε 以内) なら最も上 (y が小さい方)。
+- 上から順に調べ、コスト 0 の候補が見つかったらそこで打ち切ってよい。
+- すべての候補でコストが正でも、最小の場所に重ねて置く。
+
+### 規模が大きくなっても重くしない工夫
+- **空間インデックス**: 縦方向を固定高さ (例: 8px) のビンに分け、各ビンにそのビンと重なるアクティブコメントを登録する。候補 y のコスト計算では、[y, y+h_B] に重なるビンのコメントだけを調べる。同じコメントを二重に数えないよう、世代番号で除外する。
+- **期限切れの除去**: 終了時刻 `e_i` の最小ヒープで管理する。コメント到着時と描画フレームごとに、期限切れのものをまとめて取り除く。コメントごとのタイマーは使わない。
+- **メモリ**: 最大同時表示数を容量とする固定長の配列 (列ごとに配列を分ける Structure of Arrays) と空きスロットのリストを使う。定常状態でメモリ確保をしない。
+- **最大同時表示数に達しているとき**: **到着したコメントを捨てる** (流れているコメントは消さない)。
+- 単体テストで、正しさに加えて性能 (300 件アクティブで 1 件の配置が十分速いこと) を確認する。
+
+### API の目安
+```kotlin
+class DanmakuField(capacity: Int, config: FieldConfig) {
+    fun place(nowSec: Double, width: Float, height: Float): Int?   // 置いたスロット番号。捨てたら null
+    fun evictExpired(nowSec: Double)
+    fun forEachActive(nowSec: Double, action: (slot: Int, x: Float, y: Float) -> Unit)
+    fun updateConfig(config: FieldConfig)  // W, H, D。変更後に配置するコメントから反映
+}
+```
+
+## 7. オーバーレイと描画 (:overlay)
+
+### ウィンドウ
+- `TYPE_APPLICATION_OVERLAY`
+- フラグ: `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_IN_SCREEN`。`PixelFormat.TRANSLUCENT`。
+- **`alpha` は `InputManager.getMaximumObscuringOpacityForTouch()` 以下 (通常 0.8) にする**。Android 12 以降はこれを超えると下のアプリにタッチが届かない。
+- 幅は画面幅、高さは画面高さ × 表示範囲 %、`Gravity.TOP`。カメラの切り欠き領域にも描く (`LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS`)。
+- 画面回転を検知したら W と H を更新する。
+
+### 前面サービス
+- `foregroundServiceType="specialUse"`。用途の説明を `PROPERTY_SPECIAL_USE_FGS_SUBTYPE` に書く。
+- 権限: `SYSTEM_ALERT_WINDOW`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、`POST_NOTIFICATIONS`、`INTERNET`。
+- 通知に「一時停止/再開」と「停止」のアクションを置く。
+- 画面が消えたら描画を止める (受信は続ける)。
+
+### コメントのビットマップ化
+- 1 行。白い文字に黒い縁取りを付ける (縁取りを `Paint.Style.STROKE` で描いてから塗りを描く)。
+- エモートは文字の高さに合わせてインラインで描く。エモート画像はメモリとディスクにキャッシュする。未取得なら最大 300ms 待ち、間に合わなければエモート名を文字で描く。
+- ビットマップの幅と高さが、配置計算の w と h になる。
+
+### 描画方式
+`CommentRenderer` インターフェースの裏に 2 つの実装を作り、XIG05 で消費電力を測ってどちらを使うか決める。
+
+- **A. OpenGL ES 3 + SurfaceView (本命)**
+  - 透過の SurfaceView (`setZOrderOnTop(true)`、`holder.setFormat(TRANSLUCENT)`) に、描画スレッドの EGL コンテキストで描く。
+  - コメント 1 件 = テクスチャ 1 枚 = 四角形 1 つ。期限切れでテクスチャを解放する。
+  - `Surface.setFrameRate(fps, FRAME_RATE_COMPATIBILITY_DEFAULT)` を呼ぶ。描画スレッドの Choreographer で、設定 fps に合わせて vsync を間引く。
+- **B. ハードウェアアクセラレーションの Canvas (比較用の基準)**
+  - 自作の View の `onDraw` で `drawBitmap` を並べる。アクティブなコメントがあるときだけ `postInvalidateOnAnimation` する。
+  - `View.setRequestedFrameRate` (API 35 以降) と `WindowManager.LayoutParams.preferredRefreshRate` で fps を伝える。
+- 共通: アクティブなコメントが 0 件になったら描画を止める。
+
+### 計測用の擬似コメント (デバッグビルドのみ)
+ネットワークを使わず、指定したレート (1 / 10 / 30 件毎秒) と長さの分布で擬似コメントを生成するモードを用意する。
+
+## 8. 消費電力の計測 (XIG05)
+
+- USB を抜き、ワイヤレス adb で操作する。画面の明るさは固定する。
+- 測る条件:
+  - アプリなし (ベースライン)
+  - オーバーレイ表示中でコメント 0 件
+  - 擬似コメント 1 / 10 / 30 件毎秒
+- 測る場面: ホーム画面の上、Twitch アプリで動画を再生している上。
+- 各条件で 2 分慣らしてから 10 分測る。
+- 記録するもの:
+  - Perfetto: `android.power` (電池の電流と残量、`battery_poll_ms: 1000`)、`linux.process_stats`、`linux.sys_stats` (CPU)
+  - `dumpsys gfxinfo <package> framestats`
+  - `dumpsys SurfaceFlinger` (オーバーレイによって GPU 合成 (CLIENT) に切り替わっていないか)
+- 計測手順と集計はスクリプト化する。
+
+## 9. リリース (GitHub Actions)
+
+- PR と push: ビルドと単体テストを実行する。
+- `v*` タグを push したとき: 署名済みの release APK をビルドし、GitHub Release に添付する。
+- 署名に使う Secrets: `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` (キーストアの作成と登録はリポジトリのオーナーが行う)。
+
+## 10. 実装の段階
+
+| 段階 | 内容 | 依存 |
+| --- | --- | --- |
+| P0 | Gradle プロジェクトの土台 (4 モジュール、ビルドが通るところまで) | — |
+| P1 | `:twitch` チャット受信と IRC パーサ | P0 |
+| P2 | `:danmaku-core` 配置計算 | P0 |
+| P3 | `:overlay` サービスとウィンドウの土台、権限の取得 | P0 |
+| P4 | ビットマップ化、描画 A と B、擬似コメント | P2, P3 |
+| P5 | 消費電力の計測と描画方式の決定 | P4 |
+| P6 | `:app` チャンネル検索、設定画面、エモート | P1, P4 |
+| P7 | 実配信での長時間試験、仕上げ | P5, P6 |
+| P8 | GitHub Actions (CI とリリース) | P0 |
+
+P1、P2、P3 は互いに独立しているので並列で進められる。
