@@ -8,6 +8,8 @@
 # 電池の残量・温度の変化による偏りを減らすため、前半は順方向、後半は逆方向で回す:
 #   none, gl1, gl10, gl30, canvas1, canvas10, canvas30,
 #   canvas30, canvas10, canvas1, gl30, gl10, gl1, none
+#
+# 環境変数 MATRIX_RENDERERS で対象を絞れる (既定 "none gl canvas")。例: MATRIX_RENDERERS="none gl"
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -51,8 +53,15 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-RENDERERS=(none gl gl gl canvas canvas canvas)
-RATES=(0 1 10 30 1 10 30)
+RENDERERS=()
+RATES=()
+for r in ${MATRIX_RENDERERS:-none gl canvas}; do
+  case "$r" in
+    none) RENDERERS+=(none); RATES+=(0) ;;
+    gl|canvas) RENDERERS+=("$r" "$r" "$r"); RATES+=(1 10 30) ;;
+    *) echo "error: unknown renderer in MATRIX_RENDERERS: $r" >&2; exit 2 ;;
+  esac
+done
 COUNT=${#RENDERERS[@]}
 RESULT_FILES=()
 
@@ -128,6 +137,9 @@ for r in results:
     key = (r["conditions"]["renderer"], float(r["conditions"]["rate"]))
     groups.setdefault(key, []).append(r)
 
+# MATRIX_RENDERERS で絞ったときは、計測していない条件を表に出さない。
+order = [o for o in order if (o[0], o[1]) in groups]
+
 
 def mean_of(runs, key):
     vals = [r[key] for r in runs if r.get(key) is not None]
@@ -184,7 +196,7 @@ for renderer, rate, _ in order:
         "validity": validity_text(runs),
     }
 
-baseline = summary[("none", 0.0)]["avg_power_mw"]
+baseline = summary.get(("none", 0.0), {}).get("avg_power_mw")
 
 lines = []
 lines.append("# 消費電力 計測結果")
