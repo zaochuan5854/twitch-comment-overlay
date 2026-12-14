@@ -17,9 +17,12 @@ import kotlinx.coroutines.flow.asStateFlow
 object OverlayController {
     /** オーバーレイ (前面サービス) を起動し、[channelLogin] のコメントを流し始める。動作中なら接続先を切り替える。 */
     fun start(context: Context, channelLogin: String) {
+        // 空のまま前面サービスを起動すると、サービスが startForeground せずに終了してクラッシュするため弾く。
+        val login = channelLogin.trim().removePrefix("#").lowercase()
+        if (login.isEmpty()) return
         val intent = Intent(context, OverlayService::class.java).apply {
             action = OverlayService.ACTION_START
-            putExtra(OverlayService.EXTRA_CHANNEL, channelLogin)
+            putExtra(OverlayService.EXTRA_CHANNEL, login)
         }
         context.startForegroundService(intent)
     }
