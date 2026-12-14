@@ -26,4 +26,5 @@ dependencies {
     implementation(libs.androidx.lifecycle.service)
     implementation(libs.okhttp)
     testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }
