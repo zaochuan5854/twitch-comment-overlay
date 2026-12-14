@@ -16,11 +16,13 @@ import android.view.WindowManager
 internal class OverlayWindow(context: Context) {
     private val appContext = context.applicationContext
     private val windowManager = appContext.getSystemService(WindowManager::class.java)
+    private val maxOverlayAlpha: Float = maximumOverlayAlpha(appContext)
 
     private var view: OverlayPlaceholderView? = null
     private var params: WindowManager.LayoutParams? = null
     private var channelLogin: String = ""
     private var displayAreaPercent: Int = OverlaySettings().displayAreaPercent
+    private var opacityPercent: Int = OverlaySettings().opacityPercent
 
     val isAttached: Boolean
         get() = view != null
@@ -66,6 +68,13 @@ internal class OverlayWindow(context: Context) {
         updateGeometryIfAttached()
     }
 
+    /** 不透明度 (%) を更新し、表示中ならウィンドウの alpha を更新する。 */
+    fun setOpacityPercent(percent: Int) {
+        if (opacityPercent == percent) return
+        opacityPercent = percent
+        updateAlphaIfAttached()
+    }
+
     /** 画面回転や画面サイズ変更時に幅と高さを更新する。 */
     fun onDisplayChanged() {
         updateGeometryIfAttached()
@@ -78,6 +87,19 @@ internal class OverlayWindow(context: Context) {
         if (layoutParams.width == width && layoutParams.height == height) return
         layoutParams.width = width
         layoutParams.height = height
+        try {
+            windowManager.updateViewLayout(existing, layoutParams)
+        } catch (e: RuntimeException) {
+            Log.e(TAG, "Failed to update overlay window layout", e)
+        }
+    }
+
+    private fun updateAlphaIfAttached() {
+        val existing = view ?: return
+        val layoutParams = params ?: return
+        val alpha = overlayWindowAlpha(maxOverlayAlpha, opacityPercent)
+        if (layoutParams.alpha == alpha) return
+        layoutParams.alpha = alpha
         try {
             windowManager.updateViewLayout(existing, layoutParams)
         } catch (e: RuntimeException) {
@@ -108,7 +130,7 @@ internal class OverlayWindow(context: Context) {
             // システムバーやカットアウト領域にも描けるよう、指定した高さをシステムインセットで
             // 切り詰めない。
             fitInsetsTypes = 0
-            alpha = maximumOverlayAlpha(appContext)
+            alpha = overlayWindowAlpha(maxOverlayAlpha, opacityPercent)
         }
 
     private fun maximumOverlayAlpha(context: Context): Float {
@@ -125,4 +147,16 @@ internal class OverlayWindow(context: Context) {
         const val TAG = "OverlayWindow"
         const val DEFAULT_MAX_OBSCURING_OPACITY = 0.8f
     }
+}
+
+/**
+ * オーバーレイウィンドウの alpha を、入力遮蔽の上限と設定の不透明度 (%) から求める。
+ *
+ * 上限は 0〜1 に、不透明度は [OverlaySettings.OPACITY_RANGE] に丸める。
+ * 実際の alpha は「上限 × 不透明度」になる。
+ */
+internal fun overlayWindowAlpha(maxObscuringOpacity: Float, opacityPercent: Int): Float {
+    val max = maxObscuringOpacity.coerceIn(0f, 1f)
+    val percent = opacityPercent.coerceIn(OverlaySettings.OPACITY_RANGE)
+    return max * percent / 100f
 }

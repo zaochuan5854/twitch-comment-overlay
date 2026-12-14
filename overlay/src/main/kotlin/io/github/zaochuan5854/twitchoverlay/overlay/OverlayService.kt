@@ -77,6 +77,7 @@ class OverlayService : LifecycleService() {
         serviceScope.launch {
             settingsStore.settings.collect { settings ->
                 overlayWindow.setDisplayAreaPercent(settings.displayAreaPercent)
+                overlayWindow.setOpacityPercent(settings.opacityPercent)
             }
         }
     }
