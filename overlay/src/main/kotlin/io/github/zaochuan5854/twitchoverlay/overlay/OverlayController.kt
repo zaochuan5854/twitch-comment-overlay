@@ -1,0 +1,42 @@
+package io.github.zaochuan5854.twitchoverlay.overlay
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import kotlinx.coroutines.flow.StateFlow
+
+/**
+ * アプリ (:app) からオーバーレイを操作する入口。
+ *
+ * 呼び出し側の前提: [OverlayPermissions.canDrawOverlays] が true であること。
+ * POST_NOTIFICATIONS の実行時権限は呼び出し側 (:app) が事前に要求する (拒否されていても start は動く)。
+ */
+object OverlayController {
+    /** オーバーレイ (前面サービス) を起動し、[channelLogin] のコメントを流し始める。動作中なら接続先を切り替える。 */
+    fun start(context: Context, channelLogin: String) {
+        TODO("P3: feat/overlay-shell で実装")
+    }
+
+    /** オーバーレイを停止する。動作していなければ何もしない。 */
+    fun stop(context: Context) {
+        TODO("P3: feat/overlay-shell で実装")
+    }
+
+    /** 現在の状態。UI の表示に使う。 */
+    val state: StateFlow<OverlayState>
+        get() = TODO("P3: feat/overlay-shell で実装")
+}
+
+sealed interface OverlayState {
+    data object Stopped : OverlayState
+    data class Running(val channelLogin: String, val paused: Boolean) : OverlayState
+}
+
+object OverlayPermissions {
+    fun canDrawOverlays(context: Context): Boolean = Settings.canDrawOverlays(context)
+
+    /** 「他のアプリの上に重ねて表示」の設定画面を開く Intent。 */
+    fun overlayPermissionIntent(context: Context): Intent =
+        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+}

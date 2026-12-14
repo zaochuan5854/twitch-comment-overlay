@@ -5,7 +5,7 @@ plugins {
 android {
     namespace = "io.github.zaochuan5854.twitchoverlay.overlay"
     compileSdk {
-        version = release(36)
+        version = release(37)
     }
 
     defaultConfig {
@@ -20,6 +20,10 @@ android {
 
 dependencies {
     implementation(project(":danmaku-core"))
-    implementation(project(":twitch"))
+    api(project(":twitch"))
+    implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.androidx.datastore.preferences)
+    implementation(libs.androidx.lifecycle.service)
+    implementation(libs.okhttp)
     testImplementation(libs.junit)
 }

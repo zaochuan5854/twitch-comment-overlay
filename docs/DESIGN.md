@@ -28,7 +28,7 @@ Twitch 配信のチャットコメントを、Android のオーバーレイウ�
 
 ### 非機能
 - 公開ストアには出さない。GitHub Actions でタグ push 時に署名済み APK を GitHub Release に添付する。
-- minSdk 30 / targetSdk 36 / compileSdk 36。
+- minSdk 30 / targetSdk 36 / compileSdk 37 (依存ライブラリが compileSdk 37 以上を要求するため)。
 - デバッグ・計測は XIG05 のみ (AGENTS.md 参照)。
 
 ## 2. 省電力の原則
@@ -232,3 +232,12 @@ class DanmakuField(capacity: Int, config: FieldConfig) {
 | P8 | GitHub Actions (CI とリリース) | P0 |
 
 P1、P2、P3 は互いに独立しているので並列で進められる。
+
+## 11. モジュール間の契約
+
+並列開発でぶつからないよう、モジュール間の型とインターフェースを先に固定している。変更するときは親 (オーケストレーター) が行う。
+
+- `:twitch` `chat/ChatModels.kt`、`chat/ChatClient.kt`: 受信したコメントの型、受信クライアントのインターフェース
+- `:twitch` `search/ChannelSearch.kt`: チャンネル検索のインターフェースと結果の型
+- `:overlay` `OverlaySettings.kt`、`OverlaySettingsStore.kt`: 設定の型と保存先 (DataStore)
+- `:overlay` `OverlayController.kt`: アプリからオーバーレイを起動・停止する入口、権限の補助関数
