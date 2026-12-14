@@ -163,8 +163,9 @@ object IrcParser {
      * [IrcMessage] が `PRIVMSG` なら [ChatMessage] に変換する。それ以外は null。
      *
      * `/me` (`\u0001ACTION ...\u0001`) は本文だけを取り出す。
-     * Twitch の `emotes` タグは `/me` の場合 `\u0001ACTION ` の分だけ位置がずれるため、
-     * タグの位置が本文の先頭より後ろを指していればその分を補正する。
+     * `/me` の `emotes` タグの位置が本文基準か `\u0001ACTION ` 込みかは確証がないため、
+     * 本文基準で単語境界に一致すればそのまま、`\u0001ACTION ` 分ずらすと一致すればずらして使う。
+     * どちらにも一致しなければエモートを捨てる (文字として表示される)。
      */
     fun parseChatMessage(message: IrcMessage): ChatMessage? {
         if (!message.command.equals("PRIVMSG", ignoreCase = true)) return null
@@ -182,10 +183,15 @@ object IrcParser {
         }
 
         var emotes = parseEmotes(message.tags["emotes"])
-        if (isAction && emotes.isNotEmpty() && emotes.all { it.start >= ACTION_PREFIX.length }) {
+        if (isAction && emotes.isNotEmpty()) {
             val shift = ACTION_PREFIX.length
-            emotes = emotes.map {
+            val shifted = emotes.map {
                 EmoteRange(id = it.id, start = it.start - shift, endInclusive = it.endInclusive - shift)
+            }
+            emotes = when {
+                emotesMatchWords(text, emotes) -> emotes
+                emotesMatchWords(text, shifted) -> shifted
+                else -> emptyList()
             }
         }
 
@@ -194,6 +200,22 @@ object IrcParser {
             text = text,
             emotes = emotes,
         )
+    }
+
+    /**
+     * すべての範囲が [text] 内の「空白を含まず、前後が空白か文の端」の語に一致するか。位置はコードポイント単位。
+     */
+    internal fun emotesMatchWords(text: String, emotes: List<EmoteRange>): Boolean {
+        val codePointCount = text.codePointCount(0, text.length)
+        for (e in emotes) {
+            if (e.start < 0 || e.endInclusive >= codePointCount || e.endInclusive < e.start) return false
+            val from = text.offsetByCodePoints(0, e.start)
+            val to = text.offsetByCodePoints(0, e.endInclusive + 1)
+            if (text.substring(from, to).any { it.isWhitespace() }) return false
+            if (from > 0 && !text[from - 1].isWhitespace()) return false
+            if (to < text.length && !text[to].isWhitespace()) return false
+        }
+        return true
     }
 
     private fun parseTags(tagPart: String, destination: MutableMap<String, String>) {

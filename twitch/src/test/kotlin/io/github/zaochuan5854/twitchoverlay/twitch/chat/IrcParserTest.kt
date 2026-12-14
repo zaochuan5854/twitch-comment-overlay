@@ -132,6 +132,29 @@ class IrcParserTest {
     }
 
     @Test
+    fun `me message emote positions relative to the body are kept`() {
+        val line =
+            "@emotes=25:12-16;id=me-2 :u!u@u.tmi.twitch.tv PRIVMSG #channel :" +
+                "\u0001ACTION hello world Kappa\u0001"
+
+        val chatMessage = IrcParser.parseChatMessage(IrcParser.parseLine(line)!!)!!
+
+        assertEquals("hello world Kappa", chatMessage.text)
+        assertEquals(listOf(EmoteRange(id = "25", start = 12, endInclusive = 16)), chatMessage.emotes)
+    }
+
+    @Test
+    fun `me message emotes that match neither convention are dropped`() {
+        val line =
+            "@emotes=25:2-3;id=me-3 :u!u@u.tmi.twitch.tv PRIVMSG #channel :" +
+                "\u0001ACTION hello world\u0001"
+
+        val chatMessage = IrcParser.parseChatMessage(IrcParser.parseLine(line)!!)!!
+
+        assertEquals(emptyList<EmoteRange>(), chatMessage.emotes)
+    }
+
+    @Test
     fun `extracts the body from a me message without emotes`() {
         val line = ":u!u@u.tmi.twitch.tv PRIVMSG #channel :\u0001ACTION dances\u0001"
 
