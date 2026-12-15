@@ -42,6 +42,7 @@ android {
         // benchmark でも共有する (release には含めない)。
         getByName("benchmark") {
             kotlin.srcDir("src/debug/kotlin")
+            res.srcDir("src/debug/res")
             manifest.srcFile("src/debug/AndroidManifest.xml")
         }
     }

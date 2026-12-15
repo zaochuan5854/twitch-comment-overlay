@@ -76,7 +76,7 @@ class CommentOverlayEngine(
     /** アクティブなコメント数。ワーカーがビットマップ化前に読む。 */
     @Volatile private var activeCount = 0
 
-    /** start / stopSource ごとに増やし、古い供給元から届いた結果を捨てる。 */
+    /** start ごとに増やし、古い供給元から届いた結果を捨てる。 */
     private val activeGeneration = AtomicLong(0L)
 
     // --- メインスレッドで作る・触るもの ---
@@ -208,15 +208,9 @@ class CommentOverlayEngine(
         }
     }
 
-    /** 供給元を止める。流れているコメントは消さない。 */
-    fun stopSource() {
-        if (released) return
-        cancelSource()
-    }
-
     /**
-     * 設定を反映する。流れる時間・fps・文字サイズ・色・エモート表示・最大同時表示数が対象。
-     * 変更後に届いたコメントから反映し、流れているコメントはそのまま流す。
+     * 設定を反映する。流れる時間・フレームレート・文字サイズ・色・エモート表示・最大同時表示数・
+     * ADPF・低解像度描画が対象。変更後に届いたコメントから反映し、流れているコメントはそのまま流す。
      */
     fun updateSettings(settings: OverlaySettings) {
         if (released) return

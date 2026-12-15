@@ -19,7 +19,7 @@ class CommentMotion(
 /**
  * ビットマップ化済みのコメントを、[CommentMotion] に従って動かしながら描く。
  *
- * 実装は 2 つ: OpenGL ES (本命) と Canvas (比較用)。docs/DESIGN.md 7 章「描画方式」。
+ * 実装は 2 つ: OpenGL ES (既定) と Canvas (比較用)。docs/DESIGN.md 7 章「描画方式」。
  *
  * スレッド:
  * - インスタンスの生成と [view] の参照はメインスレッド。

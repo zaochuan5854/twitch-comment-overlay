@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.text.InputType
 import android.util.Log
 import android.view.Display
+import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
 import android.widget.EditText
@@ -23,7 +24,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * オーバーレイの動作確認・消費電力計測用の画面 (デバッグビルドのみ)。
+ * オーバーレイの動作確認・消費電力計測用の画面 (デバッグ・benchmark ビルドのみ)。
  *
  * 画面から操作するほか、adb から extras 付きで起動すると画面を出さずに操作して閉じる (計測スクリプト用):
  * ```
@@ -210,31 +211,32 @@ class OverlayDebugActivity : Activity() {
         }
         val rendererGroup = RadioGroup(this).apply {
             orientation = RadioGroup.HORIZONTAL
-            RendererKind.entries.forEachIndexed { index, kind ->
-                addView(RadioButton(this@OverlayDebugActivity).apply {
-                    id = index + 1
-                    text = kind.name
-                })
-            }
-            check(1)
+        }
+        val rendererButtons = RendererKind.entries.mapIndexed { index, kind ->
+            RadioButton(this).apply {
+                id = View.generateViewId()
+                text = kind.name
+                isChecked = index == 0
+            }.also { rendererGroup.addView(it) }
         }
 
         val startButton = Button(this).apply {
-            text = "start"
+            text = getString(R.string.overlay_debug_start)
             setOnClickListener {
                 val rate = rateInput.text.toString().toDoubleOrNull() ?: 0.0
                 val channel = channelInput.text.toString().trim().ifEmpty { if (rate > 0) "synthetic" else "" }
                 if (channel.isEmpty()) {
                     Toast.makeText(this@OverlayDebugActivity, "Enter a channel name", Toast.LENGTH_SHORT).show()
                 } else {
-                    val kind = RendererKind.entries[rendererGroup.checkedRadioButtonId - 1]
+                    val selectedIndex = rendererButtons.indexOfFirst { it.isChecked }.coerceAtLeast(0)
+                    val kind = RendererKind.entries[selectedIndex]
                     OverlayController.start(this@OverlayDebugActivity, channel, kind, rate)
                 }
             }
         }
 
         val stopButton = Button(this).apply {
-            text = "stop"
+            text = getString(R.string.overlay_debug_stop)
             setOnClickListener { OverlayController.stop(this@OverlayDebugActivity) }
         }
 

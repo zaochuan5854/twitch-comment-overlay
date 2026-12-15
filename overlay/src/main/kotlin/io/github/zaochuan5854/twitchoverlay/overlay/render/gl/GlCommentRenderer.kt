@@ -54,8 +54,8 @@ import kotlin.math.roundToInt
  *
  * 生成と [view] の参照はメインスレッド。それ以外のメソッドはすべてエンジンスレッドから呼ばれる。
  * EGL コンテキストの作成、Surface の受け取り、EGL window surface の生成・破棄はすべて
- * エンジンスレッドで行う。メインスレッドから来る [SurfaceHolder.Callback] とは [lock] で
- * 保護した受け渡し用フィールドだけでやり取りする。
+ * エンジンスレッドで行う。メインスレッドから来る [SurfaceHolder.Callback] や View のレイアウト変更は、
+ * [lock] で保護した Surface の受け渡し用フィールドと、`@Volatile` のサイズ・切り替えフラグを更新する。
  */
 class GlCommentRenderer(context: Context) : CommentRenderer, PresentationTimeRenderer, LowResolutionRenderer {
     private val appContext = context.applicationContext
@@ -559,23 +559,21 @@ class GlCommentRenderer(context: Context) : CommentRenderer, PresentationTimeRen
         val logicalW = logicalWidth
         val logicalH = logicalHeight
         if (logicalW <= 0 || logicalH <= 0) return
-        val desiredW = if (lowResolutionEnabled) {
-            (logicalW * OverlaySettings.LOW_RESOLUTION_SCALE).roundToInt().coerceAtLeast(1)
-        } else {
-            logicalW
-        }
-        val desiredH = if (lowResolutionEnabled) {
-            (logicalH * OverlaySettings.LOW_RESOLUTION_SCALE).roundToInt().coerceAtLeast(1)
-        } else {
-            logicalH
-        }
-        if (!resolutionDirty && desiredW == appliedBufferWidth && desiredH == appliedBufferHeight) return
+        val (desiredW, desiredH) = bufferSize(logicalW, logicalH)
         resolutionDirty = false
         if (desiredW == appliedBufferWidth && desiredH == appliedBufferHeight) return
         val config = eglConfig ?: return
         if (eglDisplay == EGL14.EGL_NO_DISPLAY || eglContext == EGL14.EGL_NO_CONTEXT) return
         destroyWindowSurfaceOnEngine()
         createWindowSurfaceOnEngine(surface, logicalW, logicalH, config)
+    }
+
+    /** 低解像度描画が有効なら描画バッファの寸法を [OverlaySettings.LOW_RESOLUTION_SCALE] 倍にする。 */
+    private fun bufferSize(logicalWidth: Int, logicalHeight: Int): Pair<Int, Int> {
+        if (!lowResolutionEnabled) return logicalWidth to logicalHeight
+        val scale = OverlaySettings.LOW_RESOLUTION_SCALE
+        return (logicalWidth * scale).roundToInt().coerceAtLeast(1) to
+            (logicalHeight * scale).roundToInt().coerceAtLeast(1)
     }
 
     private fun ensureEglContext() {
@@ -691,16 +689,7 @@ class GlCommentRenderer(context: Context) : CommentRenderer, PresentationTimeRen
         val context = eglContext
         val logicalW = logicalWidth.takeIf { it > 0 } ?: width
         val logicalH = logicalHeight.takeIf { it > 0 } ?: height
-        val desiredW = if (lowResolutionEnabled) {
-            (logicalW * OverlaySettings.LOW_RESOLUTION_SCALE).roundToInt().coerceAtLeast(1)
-        } else {
-            logicalW
-        }
-        val desiredH = if (lowResolutionEnabled) {
-            (logicalH * OverlaySettings.LOW_RESOLUTION_SCALE).roundToInt().coerceAtLeast(1)
-        } else {
-            logicalH
-        }
+        val (desiredW, desiredH) = bufferSize(logicalW, logicalH)
         val geometryApplied = NativeWindowGeometry.setBuffersGeometry(surface, desiredW, desiredH)
         appliedBufferWidth = desiredW
         appliedBufferHeight = desiredH

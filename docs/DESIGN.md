@@ -45,7 +45,7 @@ Twitch 配信のチャットコメントを、Android のオーバーレイウ�
 
 #### フレームレートの選択肢 (divisor)
 
-- 固定の fps 一覧 (30/60/90/120) は画面のリフレッシュレートを割り切れないことがあり、例えば 90Hz で 60fps にするとフレーム間隔が 1 vsync と 2 vsync を交互に取ってガタつく。そこで、画面のハードウェアリフレッシュレート hz を整数 d で割った値 (fps = hz/d) だけを選択肢にする。整数 d ならフレーム間隔は常に d × vsync 周期で揃い、端数の持ち越しがない。エンジンの目標間隔も `d × 実測 vsync 周期` にし、プレゼントペーシングが測った実際の vsync 周期を使う。
+- 固定の fps 一覧 (30/60/90/120) は画面のリフレッシュレートを割り切れないことがあり、例えば 90Hz で 60fps にするとフレーム間隔が 1 vsync と 2 vsync を交互に取ってガタつく。そこで、画面のハードウェアリフレッシュレート hz を整数 d で割った値 (fps = hz/d) だけを選択肢にする。整数 d ならフレーム間隔は常に d × vsync 周期で揃い、端数の持ち越しがない。エンジンの目標間隔は、解決後の fps の理想間隔を現在の実測 vsync 周期の整数倍に四捨五入して求め、プレゼントペーシングが測った実際の vsync 周期を使う (画面のモードが下がっても設定 fps を保つ)。
 - hz には現在のモードの値ではなく、現在のモードと同じ物理サイズ (幅・高さ) の `Display.getSupportedModes()` のうち最大のリフレッシュレートを使う。アプリが 60fps を要求すると現在のモードが 60Hz に落ちることがあるため。119.99 のような値は表示時に 120 へ丸める。
 - 選択肢は `hz/d ≥ 28` を満たす d = 1, 2, 4。d = 3 は `hz/3` が 28〜32 に収まり、かつ d = 2, 4 のどちらも 28〜32 に入らないときだけ加える (例: 90Hz → 90, 45, 30 / 120Hz → 120, 60, 30 / 144Hz → 144, 72, 36)。非整数 fps (165Hz の 82.5, 41.25) もそのまま使う。
 - 例: 120Hz では パフォーマンス 120 / バランス 60 / バッテリー 30、144Hz では 144 / 72 / 36。
@@ -214,22 +214,22 @@ class DanmakuField(capacity: Int, config: FieldConfig) {
 - コメントの幅と高さ (`RasterizedComment.width/height`) が、配置計算の w と h になる。
 
 ### 描画方式
-`CommentRenderer` インターフェースの裏に 2 つの実装を作り、XIG05 で消費電力を測ってどちらを使うか決める。
+`CommentRenderer` インターフェースの裏に 2 つの実装がある。XIG05 での消費電力計測の結果、既定の描画方式は GL 版で、Canvas 版は比較用に残している。
 
-- **A. OpenGL ES 3 + SurfaceView (本命)**
-  - 透過の SurfaceView (`setZOrderOnTop(true)`、`holder.setFormat(TRANSLUCENT)`) に、描画スレッドの EGL コンテキストで描く。
+- **A. OpenGL ES 3 (既定)**
+  - 描画先はオーバーレイウィンドウ自身の Surface。専用の `Dialog` のウィンドウを作り、`Window.takeSurface` で受け取った Surface に描画スレッドの EGL コンテキストで描く。SurfaceView は別レイヤーの入力ウィンドウを作り、タッチの透過と不透明度の合成に影響するため使わない。
   - **描画命令をまとめる** (1 フレームの GL 呼び出しをコメント数に依存させない)。
     - コメントアトラス: 文字のビットマップは大きなテクスチャ (ページ) に棚詰めで置く。ページに入らない長いコメントだけ専用テクスチャ。
     - エモートアトラス: エモート画像はキー (ID と解像度) ごとに 1 回だけ固定マスのアトラスに置き、同じエモートを使い回す。表示中のコメントが参照しているものは消さない (参照数)。追い出しは参照 0 のものから LRU。
     - インスタンス描画: コメントとエモートを 1 インスタンス = 四角形 1 つとして、テクスチャごとに `glDrawArraysInstanced` 1 回で描く。
     - 動きの計算は頂点シェーダ: インスタンスには配置時刻・開始 x・速さ・y (エモートはコメント内のずれも) を追加時に 1 回だけ書く。毎フレーム渡すのは現在時刻の uniform 1 つ。float の精度落ちを避けるため、時刻は基準時刻からの差にし、基準が古くなったら全インスタンスを書き直す。
-  - `Surface.setFrameRate(解決後の fps, FRAME_RATE_COMPATIBILITY_DEFAULT)` を呼ぶ。描画スレッドの Choreographer とプレゼントペーシングで、divisor d の目標間隔 `d × 実測 vsync 周期` に合わせて vsync を間引く。
+  - `Surface.setFrameRate(解決後の fps, FRAME_RATE_COMPATIBILITY_DEFAULT)` を呼ぶ。描画スレッドの Handler で次に表示する vsync の手前に 1 回だけ起きて描き、`EGL_ANDROID_presentation_time` で表示時刻を指定する (present ペーシング)。目標間隔は、現在の vsync 周期を整数倍に丸めて求める。EGL 拡張が使えない場合や Canvas 版では Choreographer のフレームコールバックにフォールバックする。
 - **B. ハードウェアアクセラレーションの Canvas (比較用の基準)**
   - 自作の View の `onDraw` で `drawBitmap` を並べる。x は `CommentMotion` から自分で計算し、エモートは共有のエモート画像を拡大縮小して描く。アクティブなコメントがあるときだけ `postInvalidateOnAnimation` する。
-  - `View.setRequestedFrameRate` (API 35 以降) と `WindowManager.LayoutParams.preferredRefreshRate` で fps を伝える。
+  - `View.setRequestedFrameRate` (API 35 以降) で fps を伝える。
 - 共通: アクティブなコメントが 0 件になったら描画を止める。
 
-### 計測用の擬似コメント (デバッグビルドのみ)
+### 計測用の擬似コメント (デバッグ・benchmark ビルドのみ)
 ネットワークを使わず、指定したレート (1 / 10 / 30 件毎秒) と長さの分布で擬似コメントを生成するモードを用意する。
 
 ## 8. 消費電力の計測 (XIG05)

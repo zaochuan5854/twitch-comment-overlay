@@ -137,27 +137,6 @@ class ChannelSearchViewModel(
         }
     }
 
-    fun addRecentChannel(result: ChannelSearchResult) {
-        addRecentChannel(
-            RecentChannel(
-                login = result.login,
-                displayName = result.displayName,
-                profileImageUrl = result.profileImageUrl,
-            )
-        )
-    }
-
-    /** 検索結果を使わず、入力した文字列をそのままログイン名として履歴に追加する。 */
-    fun addRecentChannel(login: String) {
-        addRecentChannel(
-            RecentChannel(
-                login = login,
-                displayName = login,
-                profileImageUrl = null,
-            )
-        )
-    }
-
     companion object {
         const val SEARCH_DEBOUNCE_MS = 300L
         const val MAX_RECENT_CHANNELS = 10

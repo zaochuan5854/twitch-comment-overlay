@@ -19,21 +19,12 @@ class EngineMathTest {
     }
 
     @Test
-    fun frameIntervalSubtractsOneMillisecondMargin() {
-        assertEquals(15_666_666L, EngineMath.frameIntervalNanos(60))
-        assertEquals(32_333_333L, EngineMath.frameIntervalNanos(30))
-        assertEquals(10_111_111L, EngineMath.frameIntervalNanos(90))
-        assertEquals(7_333_333L, EngineMath.frameIntervalNanos(120))
-        assertEquals(16_666_666L, EngineMath.frameIntervalNanos(60, marginNanos = 0L))
-    }
-
-    @Test
     fun firstFrameIsAlwaysDrawn() {
         assertTrue(
             EngineMath.shouldDrawFrame(
                 lastDrawnFrameTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS,
                 frameTimeNanos = 0L,
-                fps = 60,
+                targetIntervalNanos = EngineMath.targetIntervalNanos(60f),
             ),
         )
     }
@@ -41,28 +32,29 @@ class EngineMathTest {
     @Test
     fun framesFasterThanConfiguredFpsAreSkipped() {
         val last = 1_000_000_000L
-        val interval = EngineMath.frameIntervalNanos(60)
-        assertFalse(EngineMath.shouldDrawFrame(last, last + interval - 1, 60))
-        assertTrue(EngineMath.shouldDrawFrame(last, last + interval, 60))
-        assertTrue(EngineMath.shouldDrawFrame(last, last + interval + 1, 60))
+        val interval = EngineMath.targetIntervalNanos(60f) - EngineMath.DEFAULT_FRAME_MARGIN_NANOS
+        assertFalse(EngineMath.shouldDrawFrame(last, last + interval - 1, EngineMath.targetIntervalNanos(60f)))
+        assertTrue(EngineMath.shouldDrawFrame(last, last + interval, EngineMath.targetIntervalNanos(60f)))
+        assertTrue(EngineMath.shouldDrawFrame(last, last + interval + 1, EngineMath.targetIntervalNanos(60f)))
     }
 
     @Test
     fun marginAllowsOneMillisecondJitter() {
         val last = 1_000_000_000L
-        val exact = 1_000_000_000L / 60
-        assertFalse(EngineMath.shouldDrawFrame(last, last + exact - 1_000_000 - 1, 60))
-        assertTrue(EngineMath.shouldDrawFrame(last, last + exact - 1_000_000, 60))
+        val exact = EngineMath.targetIntervalNanos(60f)
+        assertFalse(EngineMath.shouldDrawFrame(last, last + exact - 1_000_000 - 1, exact))
+        assertTrue(EngineMath.shouldDrawFrame(last, last + exact - 1_000_000, exact))
     }
 
     @Test
     fun thirtyFpsDrawsEveryOtherSixtyHzVsync() {
         val vsync = 16_666_667L
+        val interval = EngineMath.targetIntervalNanos(30f)
         var lastDrawn = EngineMath.NO_PREVIOUS_FRAME_NANOS
         var drawnFrames = 0
         var t = 0L
         repeat(60) {
-            if (EngineMath.shouldDrawFrame(lastDrawn, t, 30)) {
+            if (EngineMath.shouldDrawFrame(lastDrawn, t, interval)) {
                 lastDrawn = t
                 drawnFrames++
             }
@@ -74,11 +66,12 @@ class EngineMathTest {
     @Test
     fun highRefreshRateIsThinnedToSixtyFps() {
         val vsync = 8_333_333L
+        val interval = EngineMath.targetIntervalNanos(60f)
         var lastDrawn = EngineMath.NO_PREVIOUS_FRAME_NANOS
         var drawnFrames = 0
         var t = 0L
         repeat(120) {
-            if (EngineMath.shouldDrawFrame(lastDrawn, t, 60)) {
+            if (EngineMath.shouldDrawFrame(lastDrawn, t, interval)) {
                 lastDrawn = t
                 drawnFrames++
             }
@@ -99,53 +92,35 @@ class EngineMathTest {
     }
 
     @Test
-    fun pacingIsOnlyNeededWhenFpsIsBelowRefreshRate() {
-        val vsync120 = EngineMath.vsyncPeriodNanos(120f)
-        assertTrue(EngineMath.canPaceFrames(30, vsync120))
-        assertTrue(EngineMath.canPaceFrames(60, vsync120))
-        assertTrue(EngineMath.canPaceFrames(90, vsync120))
-        assertFalse(EngineMath.canPaceFrames(120, vsync120))
-
-        val vsync60 = EngineMath.vsyncPeriodNanos(60f)
-        assertTrue(EngineMath.canPaceFrames(30, vsync60))
-        assertFalse(EngineMath.canPaceFrames(60, vsync60))
-        assertFalse(EngineMath.canPaceFrames(120, vsync60))
-
-        val vsync90 = EngineMath.vsyncPeriodNanos(90f)
-        assertFalse(EngineMath.canPaceFrames(90, vsync90))
-        assertTrue(EngineMath.canPaceFrames(60, vsync90))
-
-        // リフレッシュレートが取れないときはペーシングしない (従来どおり毎 vsync)。
-        assertFalse(EngineMath.canPaceFrames(60, 0L))
-    }
-
-    @Test
     fun pacingDelayWakesHalfVsyncBeforeTargetFrame() {
         val last = 1_000_000_000L
         val vsync = EngineMath.vsyncPeriodNanos(120f) // 8_333_333
         val now = last + 500_000L
+        val interval = EngineMath.targetIntervalNanos(60f)
         // 目標時刻 = last + 1e9/60 - vsync/2 = last + 12_500_000。now から 12_000_000 ns 後。
-        assertEquals(12, EngineMath.framePacingDelayMillis(last, now, 60, vsync))
+        assertEquals(12, EngineMath.framePacingDelayMillis(last, now, interval, vsync))
         // 1 ナノ秒でも遅い現在時刻なら切り捨てで 1ms 短くなる。
-        assertEquals(11, EngineMath.framePacingDelayMillis(last, now + 1, 60, vsync))
+        assertEquals(11, EngineMath.framePacingDelayMillis(last, now + 1, interval, vsync))
     }
 
     @Test
     fun pacingDelayIsZeroWhenNoPacingOrAlreadyDue() {
         val last = 1_000_000_000L
         val vsync120 = EngineMath.vsyncPeriodNanos(120f)
+        val interval60 = EngineMath.targetIntervalNanos(60f)
+        val interval120 = EngineMath.targetIntervalNanos(120f)
         // まだ 1 フレームも描いていない
         assertEquals(
             0,
-            EngineMath.framePacingDelayMillis(EngineMath.NO_PREVIOUS_FRAME_NANOS, last, 60, vsync120),
+            EngineMath.framePacingDelayMillis(EngineMath.NO_PREVIOUS_FRAME_NANOS, last, interval60, vsync120),
         )
         // fps ≥ リフレッシュレート (毎 vsync 描く)
-        assertEquals(0, EngineMath.framePacingDelayMillis(last, last + 1_000_000L, 120, vsync120))
+        assertEquals(0, EngineMath.framePacingDelayMillis(last, last + 1_000_000L, interval120, vsync120))
         // リフレッシュレート不明 (フォールバック)
-        assertEquals(0, EngineMath.framePacingDelayMillis(last, last + 1_000_000L, 60, 0L))
+        assertEquals(0, EngineMath.framePacingDelayMillis(last, last + 1_000_000L, interval60, 0L))
         // 起きる予定時刻を過ぎている
-        assertEquals(0, EngineMath.framePacingDelayMillis(last, last + 12_500_000L, 60, vsync120))
-        assertEquals(0, EngineMath.framePacingDelayMillis(last, last + 20_000_000L, 60, vsync120))
+        assertEquals(0, EngineMath.framePacingDelayMillis(last, last + 12_500_000L, interval60, vsync120))
+        assertEquals(0, EngineMath.framePacingDelayMillis(last, last + 20_000_000L, interval60, vsync120))
     }
 
     /**
@@ -154,23 +129,24 @@ class EngineMathTest {
      * 返り値は描いた vsync の番号 (0 始まり)。
      */
     private fun simulateDrawnVsyncIndices(
-        fps: Int,
+        fps: Float,
         refreshRateHz: Float,
         drawCostNanos: Long,
         vsyncCount: Int,
     ): List<Long> {
         val vsync = EngineMath.vsyncPeriodNanos(refreshRateHz)
+        val interval = EngineMath.targetIntervalNanos(fps)
         var lastDrawn = EngineMath.NO_PREVIOUS_FRAME_NANOS
         val drawn = mutableListOf<Long>()
         var index = 0L
         while (index < vsyncCount) {
             val frameTime = index * vsync
-            if (EngineMath.shouldDrawFrame(lastDrawn, frameTime, fps)) {
+            if (EngineMath.shouldDrawFrame(lastDrawn, frameTime, interval)) {
                 lastDrawn = frameTime
                 drawn += index
             }
             val now = frameTime + drawCostNanos
-            val delayMs = EngineMath.framePacingDelayMillis(lastDrawn, now, fps, vsync)
+            val delayMs = EngineMath.framePacingDelayMillis(lastDrawn, now, interval, vsync)
             val wakeAt = now + delayMs * 1_000_000L
             // vsync を要求してから次に返ってくる境界は wakeAt より後。
             index = wakeAt / vsync + 1
@@ -181,7 +157,7 @@ class EngineMathTest {
     @Test
     fun sixtyFpsOn120HzDrawsEverySecondVsync() {
         val drawn = simulateDrawnVsyncIndices(
-            fps = 60,
+            fps = 60f,
             refreshRateHz = 120f,
             drawCostNanos = 500_000L,
             vsyncCount = 120,
@@ -193,7 +169,7 @@ class EngineMathTest {
     @Test
     fun thirtyFpsOn120HzDrawsEveryFourthVsync() {
         val drawn = simulateDrawnVsyncIndices(
-            fps = 30,
+            fps = 30f,
             refreshRateHz = 120f,
             drawCostNanos = 500_000L,
             vsyncCount = 120,
@@ -205,7 +181,7 @@ class EngineMathTest {
     fun heavyFrameStillDrawsEverySecondVsyncOn120Hz() {
         // 描画にほぼ目標間隔 (16.67ms) 近くかかり起きる余裕がない場合でも、狙いの vsync で描く。
         val drawn = simulateDrawnVsyncIndices(
-            fps = 60,
+            fps = 60f,
             refreshRateHz = 120f,
             drawCostNanos = 12_000_000L,
             vsyncCount = 120,
@@ -216,7 +192,7 @@ class EngineMathTest {
     @Test
     fun fpsAtRefreshRateDrawsEveryVsyncWithoutPacing() {
         val drawn = simulateDrawnVsyncIndices(
-            fps = 120,
+            fps = 120f,
             refreshRateHz = 120f,
             drawCostNanos = 500_000L,
             vsyncCount = 24,
@@ -258,7 +234,7 @@ class EngineMathTest {
             due = EngineMath.nextPresentationDue(
                 dueNanos = due,
                 presentedNanos = target,
-                targetIntervalNanos = EngineMath.targetIntervalNanos(60),
+                targetIntervalNanos = EngineMath.targetIntervalNanos(60f),
                 toleranceNanos = tolerance,
             )
         }
@@ -273,7 +249,7 @@ class EngineMathTest {
         val last = phase + 2 * period
         // 30fps の理想間隔 33_333_333 は 4 vsync (33_333_332) より 1ns 長い。
         val target = EngineMath.selectPresentationTime(
-            dueNanos = last + EngineMath.targetIntervalNanos(30),
+            dueNanos = last + EngineMath.targetIntervalNanos(30f),
             lastPresentationNanos = last,
             phaseNanos = phase,
             periodNanos = period,
@@ -282,7 +258,7 @@ class EngineMathTest {
         assertEquals(
             last + 5 * period,
             EngineMath.selectPresentationTime(
-                dueNanos = last + EngineMath.targetIntervalNanos(30),
+                dueNanos = last + EngineMath.targetIntervalNanos(30f),
                 lastPresentationNanos = last,
                 phaseNanos = phase,
                 periodNanos = period,
@@ -318,7 +294,7 @@ class EngineMathTest {
             due = EngineMath.nextPresentationDue(
                 dueNanos = due,
                 presentedNanos = target,
-                targetIntervalNanos = EngineMath.targetIntervalNanos(90),
+                targetIntervalNanos = EngineMath.targetIntervalNanos(90f),
                 toleranceNanos = tolerance,
             )
         }
@@ -329,7 +305,7 @@ class EngineMathTest {
 
     @Test
     fun presentationDueResyncsAfterDroppedFrames() {
-        val interval = EngineMath.targetIntervalNanos(60)
+        val interval = EngineMath.targetIntervalNanos(60f)
         val due = 1_000_000_000L
         val onTime = EngineMath.nextPresentationDue(
             dueNanos = due,
@@ -352,14 +328,6 @@ class EngineMathTest {
         assertEquals(10_015L, EngineMath.nanosToUptimeMillis(nowUptime, nowNanos, nowNanos + 15_999_999L))
         assertEquals(10_000L, EngineMath.nanosToUptimeMillis(nowUptime, nowNanos, nowNanos - 1L))
         assertEquals(10_000L, EngineMath.nanosToUptimeMillis(nowUptime, nowNanos, nowNanos))
-    }
-
-    @Test
-    fun divisorTargetIntervalIsExactMultipleOfVsyncPeriod() {
-        val period = 8_353_333L
-        assertEquals(period * 2, EngineMath.targetIntervalNanos(divisor = 2, vsyncPeriodNanos = period))
-        assertEquals(period * 4, EngineMath.targetIntervalNanos(divisor = 4, vsyncPeriodNanos = period))
-        assertEquals(period, EngineMath.targetIntervalNanos(divisor = 1, vsyncPeriodNanos = period))
     }
 
     @Test
