@@ -28,6 +28,17 @@ data class OverlaySettings(
      * 実際の不透明度は「上限 × この値」になる。100% でも上限以上にはならない。
      */
     val opacityPercent: Int = 100,
+    /**
+     * CPU の省電力ヒント (ADPF、`PerformanceHintManager`) を使うか。
+     * 描画スレッドが「目標時間に対して実際どれだけかかったか」を OS に伝え、OS が CPU のクロックや
+     * コアを低めに選べるようにする。Android 12 (API 31) 未満では何もしない。
+     */
+    val adpfEnabled: Boolean = true,
+    /**
+     * 低解像度で描くか (省電力)。描画バッファを [LOW_RESOLUTION_SCALE] 倍の解像度にし、
+     * 表示側で拡大する。GPU とメモリ帯域の負荷が減る代わりに文字が少しぼやける。GL 版のみ。
+     */
+    val lowResolution: Boolean = false,
 ) {
     companion object {
         val DURATION_RANGE = 2f..10f
@@ -36,6 +47,9 @@ data class OverlaySettings(
         val DISPLAY_AREA_RANGE = 10..100
         val MAX_COMMENTS_RANGE = 10..300
         val OPACITY_RANGE = 10..100
+
+        /** [lowResolution] のときの描画バッファの縦横の倍率。 */
+        const val LOW_RESOLUTION_SCALE = 0.75f
 
         /** 色の選択肢 (ニコニコ動画の基本色に合わせた並び)。0xRRGGBB。 */
         val COLOR_PRESETS: List<Int> = listOf(

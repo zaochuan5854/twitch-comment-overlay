@@ -36,6 +36,8 @@ class OverlaySettingsStore(context: Context) {
             p[TEXT_COLOR] = next.textColor
             p[OUTLINE_COLOR] = next.outlineColor
             p[OPACITY] = next.opacityPercent
+            p[ADPF] = next.adpfEnabled
+            p[LOW_RESOLUTION] = next.lowResolution
         }
     }
 
@@ -51,6 +53,8 @@ class OverlaySettingsStore(context: Context) {
             textColor = p[TEXT_COLOR] ?: d.textColor,
             outlineColor = p[OUTLINE_COLOR] ?: d.outlineColor,
             opacityPercent = p[OPACITY] ?: d.opacityPercent,
+            adpfEnabled = p[ADPF] ?: d.adpfEnabled,
+            lowResolution = p[LOW_RESOLUTION] ?: d.lowResolution,
         )
     }
 
@@ -64,5 +68,7 @@ class OverlaySettingsStore(context: Context) {
         val TEXT_COLOR = intPreferencesKey("text_color")
         val OUTLINE_COLOR = intPreferencesKey("outline_color")
         val OPACITY = intPreferencesKey("opacity_percent")
+        val ADPF = booleanPreferencesKey("adpf_enabled")
+        val LOW_RESOLUTION = booleanPreferencesKey("low_resolution")
     }
 }
