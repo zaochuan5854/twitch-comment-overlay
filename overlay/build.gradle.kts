@@ -16,6 +16,22 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    buildTypes {
+        create("benchmark") {
+            initWith(getByName("release"))
+            matchingFallbacks += listOf("release")
+        }
+    }
+
+    sourceSets {
+        // 計測用の OverlayDebugActivity と擬似コメントは debug ソースセットに置いたまま
+        // benchmark でも共有する (release には含めない)。
+        getByName("benchmark") {
+            kotlin.srcDir("src/debug/kotlin")
+            manifest.srcFile("src/debug/AndroidManifest.xml")
+        }
+    }
 }
 
 dependencies {
