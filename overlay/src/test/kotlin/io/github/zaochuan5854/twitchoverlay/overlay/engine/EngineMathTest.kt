@@ -223,4 +223,134 @@ class EngineMathTest {
         )
         assertEquals((0 until 24).map { it.toLong() }, drawn)
     }
+
+    @Test
+    fun nextVsyncAtOrAfterFindsFirstVsyncOnGrid() {
+        val phase = 1_000_000_000L
+        val period = 8_353_333L
+        assertEquals(phase, EngineMath.nextVsyncAtOrAfter(phase, period, phase))
+        assertEquals(phase, EngineMath.nextVsyncAtOrAfter(phase, period, phase - 1))
+        assertEquals(phase + period, EngineMath.nextVsyncAtOrAfter(phase, period, phase + 1))
+        assertEquals(phase + 2 * period, EngineMath.nextVsyncAtOrAfter(phase, period, phase + period + 1))
+
+        val beforePhase = EngineMath.nextVsyncAtOrAfter(phase, period, phase - period * 2 - 5)
+        assertEquals(phase - period * 2, beforePhase)
+    }
+
+    @Test
+    fun selectPresentationTimePicksEverySecondVsyncForSixtyFps() {
+        val period = 8_353_333L
+        val phase = 500_000_000L
+        val tolerance = EngineMath.DEFAULT_FRAME_MARGIN_NANOS
+        var last = EngineMath.NO_PREVIOUS_FRAME_NANOS
+        var due = phase + period * 2
+        val selected = mutableListOf<Long>()
+        repeat(120) {
+            val target = EngineMath.selectPresentationTime(
+                dueNanos = due,
+                lastPresentationNanos = last,
+                phaseNanos = phase,
+                periodNanos = period,
+                toleranceNanos = tolerance,
+            )
+            selected += target
+            last = target
+            due = EngineMath.nextPresentationDue(
+                dueNanos = due,
+                presentedNanos = target,
+                targetIntervalNanos = EngineMath.targetIntervalNanos(60),
+                toleranceNanos = tolerance,
+            )
+        }
+        val expected = (1..120).map { phase + it * 2 * period }
+        assertEquals(expected, selected)
+    }
+
+    @Test
+    fun selectPresentationTimeToleratesRoundingErrorWithoutSkippingAVsync() {
+        val period = 8_333_333L
+        val phase = 0L
+        val last = phase + 2 * period
+        // 30fps の理想間隔 33_333_333 は 4 vsync (33_333_332) より 1ns 長い。
+        val target = EngineMath.selectPresentationTime(
+            dueNanos = last + EngineMath.targetIntervalNanos(30),
+            lastPresentationNanos = last,
+            phaseNanos = phase,
+            periodNanos = period,
+        )
+        assertEquals(last + 4 * period, target)
+        assertEquals(
+            last + 5 * period,
+            EngineMath.selectPresentationTime(
+                dueNanos = last + EngineMath.targetIntervalNanos(30),
+                lastPresentationNanos = last,
+                phaseNanos = phase,
+                periodNanos = period,
+                toleranceNanos = 0L,
+            ),
+        )
+    }
+
+    @Test
+    fun presentationDueKeepsFractionalVsyncForNinetyFps() {
+        val period = 8_353_333L
+        val phase = 0L
+        val tolerance = EngineMath.DEFAULT_FRAME_MARGIN_NANOS
+        var due = phase
+        var last = EngineMath.NO_PREVIOUS_FRAME_NANOS
+        var totalSteps = 0L
+        val steps = mutableListOf<Long>()
+        repeat(120) {
+            val target = EngineMath.selectPresentationTime(
+                dueNanos = due,
+                lastPresentationNanos = last,
+                phaseNanos = phase,
+                periodNanos = period,
+                toleranceNanos = tolerance,
+            )
+            if (last != EngineMath.NO_PREVIOUS_FRAME_NANOS) {
+                val step = (target - last) / period
+                assertEquals(target - last, step * period)
+                steps += step
+                totalSteps += step
+            }
+            last = target
+            due = EngineMath.nextPresentationDue(
+                dueNanos = due,
+                presentedNanos = target,
+                targetIntervalNanos = EngineMath.targetIntervalNanos(90),
+                toleranceNanos = tolerance,
+            )
+        }
+        // 120Hz で 90fps: 1 vsync と 2 vsync を混ぜて 120 フレームで約 160 vsync。
+        assertTrue(steps.all { it == 1L || it == 2L })
+        assertTrue(totalSteps in 156L..164L)
+    }
+
+    @Test
+    fun presentationDueResyncsAfterDroppedFrames() {
+        val interval = EngineMath.targetIntervalNanos(60)
+        val due = 1_000_000_000L
+        val onTime = EngineMath.nextPresentationDue(
+            dueNanos = due,
+            presentedNanos = due + 100_000L,
+            targetIntervalNanos = interval,
+        )
+        assertEquals(due + interval, onTime)
+        val late = EngineMath.nextPresentationDue(
+            dueNanos = due,
+            presentedNanos = due + interval * 2,
+            targetIntervalNanos = interval,
+        )
+        assertEquals(due + interval * 3, late)
+    }
+
+    @Test
+    fun nanosToUptimeMillisFloorsAndHandlesPast() {
+        val nowUptime = 10_000L
+        val nowNanos = 50_000_000_000L
+        assertEquals(10_015L, EngineMath.nanosToUptimeMillis(nowUptime, nowNanos, nowNanos + 15_999_999L))
+        assertEquals(10_000L, EngineMath.nanosToUptimeMillis(nowUptime, nowNanos, nowNanos - 1L))
+        assertEquals(10_000L, EngineMath.nanosToUptimeMillis(nowUptime, nowNanos, nowNanos))
+    }
 }

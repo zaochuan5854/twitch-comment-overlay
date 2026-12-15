@@ -101,4 +101,74 @@ object EngineMath {
         if (delayNanos <= 0L) return 0
         return (delayNanos / NANOS_PER_MILLI).toInt()
     }
+
+    /**
+     * [phaseNanos] を基準とする周期 [periodNanos] の vsync の並びで、[earliestNanos] 以降の最初の時刻。
+     * [phaseNanos] はどこか 1 つの vsync の時刻であればよい (過去でも未来でもよい)。
+     */
+    fun nextVsyncAtOrAfter(phaseNanos: Long, periodNanos: Long, earliestNanos: Long): Long {
+        require(periodNanos > 0L) { "periodNanos must be positive: $periodNanos" }
+        val index = Math.floorDiv(earliestNanos - phaseNanos, periodNanos)
+        var vsync = phaseNanos + index * periodNanos
+        if (vsync < earliestNanos) vsync += periodNanos
+        return vsync
+    }
+
+    /**
+     * 次に表示する vsync の時刻を選ぶ。
+     *
+     * [dueNanos] は理想の表示時刻。そこから [toleranceNanos] だけ手前の vsync も許す
+     * (周期の丸め誤差 1ns 程度で 1 vsync 余計に飛ばさないため)。
+     * [lastPresentationNanos] より前の vsync は選ばず (最低でも 1 周期後)、
+     * [notBeforeNanos] が指定されていればそれ以降の vsync を選ぶ。
+     */
+    fun selectPresentationTime(
+        dueNanos: Long,
+        lastPresentationNanos: Long,
+        phaseNanos: Long,
+        periodNanos: Long,
+        toleranceNanos: Long = DEFAULT_FRAME_MARGIN_NANOS,
+        notBeforeNanos: Long = Long.MIN_VALUE,
+    ): Long {
+        require(periodNanos > 0L) { "periodNanos must be positive: $periodNanos" }
+        var earliest = dueNanos - toleranceNanos
+        if (lastPresentationNanos != NO_PREVIOUS_FRAME_NANOS) {
+            earliest = maxOf(earliest, lastPresentationNanos + periodNanos)
+        }
+        if (notBeforeNanos != Long.MIN_VALUE) {
+            earliest = maxOf(earliest, notBeforeNanos)
+        }
+        return nextVsyncAtOrAfter(phaseNanos, periodNanos, earliest)
+    }
+
+    /**
+     * 1 フレームを表示した後、次のフレームの理想の表示時刻 [dueNanos] を進める。
+     *
+     * 通常は [dueNanos] + [targetIntervalNanos] (端数を持ち越すので、90fps のように vsync の
+     * 整数倍でない fps でも平均が設定 fps になる)。実際に選んだ [presentedNanos] が理想より
+     * [targetIntervalNanos] + [toleranceNanos] 以上遅れた (フレームを落とした) ときは
+     * [presentedNanos] に合わせ直す。
+     */
+    fun nextPresentationDue(
+        dueNanos: Long,
+        presentedNanos: Long,
+        targetIntervalNanos: Long,
+        toleranceNanos: Long = DEFAULT_FRAME_MARGIN_NANOS,
+    ): Long {
+        if (presentedNanos - dueNanos > targetIntervalNanos + toleranceNanos) {
+            return presentedNanos + targetIntervalNanos
+        }
+        return dueNanos + targetIntervalNanos
+    }
+
+    /**
+     * [System.nanoTime] の時刻 [targetNanos] を、[nowNanos] の時点の uptimeMillis [nowUptimeMillis]
+     * に対応する uptimeMillis に換算する (Handler.postAtTime 用)。手前方向へ 1ms 未満切り捨てるので、
+     * 指定した時刻より後に起きることはない。既に過ぎていれば [nowUptimeMillis]。
+     */
+    fun nanosToUptimeMillis(nowUptimeMillis: Long, nowNanos: Long, targetNanos: Long): Long {
+        val delta = targetNanos - nowNanos
+        if (delta <= 0L) return nowUptimeMillis
+        return nowUptimeMillis + delta / NANOS_PER_MILLI
+    }
 }

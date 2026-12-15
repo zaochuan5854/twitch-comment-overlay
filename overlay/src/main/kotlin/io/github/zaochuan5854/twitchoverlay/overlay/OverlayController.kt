@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import io.github.zaochuan5854.twitchoverlay.overlay.engine.FramePacing
 import io.github.zaochuan5854.twitchoverlay.overlay.render.RendererKind
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +31,7 @@ object OverlayController {
         channelLogin: String,
         renderer: RendererKind,
         syntheticRatePerSec: Double,
+        pacing: FramePacing? = null,
     ) {
         // 空のまま前面サービスを起動すると、サービスが startForeground せずに終了してクラッシュするため弾く。
         val login = channelLogin.trim().removePrefix("#").lowercase()
@@ -39,6 +41,7 @@ object OverlayController {
             putExtra(OverlayService.EXTRA_CHANNEL, login)
             putExtra(OverlayService.EXTRA_RENDERER, renderer.name)
             putExtra(OverlayService.EXTRA_SYNTHETIC_RATE, syntheticRatePerSec)
+            if (pacing != null) putExtra(OverlayService.EXTRA_PACING, pacing.name)
         }
         context.startForegroundService(intent)
     }
