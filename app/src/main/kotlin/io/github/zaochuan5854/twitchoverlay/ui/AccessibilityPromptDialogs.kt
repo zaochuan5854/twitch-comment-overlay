@@ -81,38 +81,26 @@ fun AccessibilityExplanationFlow(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                 ) {
                     Text(
-                        "GitHub や銀行のアプリなど、安全のため「上に何か表示されているとタップを受け付けない」" +
-                            "アプリがあります。コメントが流れている間、そうしたアプリではタップが効かないことがあります。",
+                        "GitHub や銀行アプリなど一部のアプリは、安全のため、コメント表示中のタップを受け付けません。",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        "このアプリの「アクセシビリティ」を ON にすると、コメントの表示方法が切り替わり、" +
-                            "そうしたアプリでも普通にタップできるようになります。",
+                        "「アクセシビリティ」を ON にすると、これらのアプリでもタップできます。" +
+                            "画面の内容を読んだり操作したりはしません。",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        "ON にしても、このアプリが画面の内容を読んだり、画面を操作したりすることはありません。" +
-                            "コメントを表示するだけです。",
+                        "ON にするときに Android が出す強い警告は、この設定を使うアプリ共通のものです。" +
+                            "銀行アプリによっては警告が出ることがあります。",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        "ON にするとき、Android は「端末のすべての操作を監視・制御できる」といった強い警告を表示します。" +
-                            "これはこの設定を使うすべてのアプリに共通する標準の文言です。",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        "銀行や決済のアプリによっては、アクセシビリティを使うアプリが入っていると警告を表示することがあります。",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        "ON にしなくてもアプリは使えます。ほとんどのアプリはそのまま普通にタップできます。" +
-                            "あとから設定画面で変更できます。",
-                        style = MaterialTheme.typography.bodyMedium,
+                        "OFF のままでも使えます。あとから設定で変更できます。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             },
