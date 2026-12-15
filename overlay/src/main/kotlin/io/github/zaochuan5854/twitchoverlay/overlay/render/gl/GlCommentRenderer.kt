@@ -13,7 +13,6 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES30
 import android.opengl.GLUtils
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -1393,7 +1392,6 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
     }
 
     private fun applyFrameRate(surface: Surface, fps: Int) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         surface.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
     }
 
