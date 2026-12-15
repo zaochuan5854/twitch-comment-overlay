@@ -4,6 +4,8 @@
 
 [English](README.md) | [日本語](README.ja.md)
 
+[![CI](https://github.com/zaochuan5854/twitch-comment-overlay/actions/workflows/ci.yml/badge.svg)](https://github.com/zaochuan5854/twitch-comment-overlay/actions/workflows/ci.yml)
+
 ## 1. What it is
 
 A native Android app (Kotlin) that shows Twitch chat over other apps as a niconico-style scrolling comment overlay. Power efficiency is the top design goal: rendering, frame pacing, and settings are built to keep drawing and wakeups to a minimum.
@@ -124,7 +126,21 @@ The `benchmark` build type is a release-like build for power measurement (R8, re
 scripts/power/install_benchmark.sh --serial <XIG05 serial>
 ```
 
-Release signing is not configured yet. A signed release via GitHub Actions is planned.
+### Releases
+
+Download the signed APK from [Releases](https://github.com/zaochuan5854/twitch-comment-overlay/releases).
+
+To cut a release, tag the commit and push the tag:
+
+```bash
+git tag v1.0.0 && git push origin v1.0.0
+```
+
+The tag triggers the release workflow, which builds a signed APK with `versionName` and `versionCode` derived from the tag, verifies the signature, and publishes a GitHub Release with the APK and its SHA-256 checksum.
+
+A dry run is available from the [Actions](https://github.com/zaochuan5854/twitch-comment-overlay/actions) tab: run the **Release** workflow manually with `dry_run` enabled. It builds and verifies the signed APK and uploads the APK and checksum as workflow artifacts without creating a Release.
+
+Release signing uses repository secrets in GitHub Actions. Without the `ANDROID_KEYSTORE_*` environment variables set locally, `assembleRelease` produces an unsigned APK.
 
 ## 7. Project structure
 

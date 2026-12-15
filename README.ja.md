@@ -4,6 +4,8 @@
 
 [English](README.md) | [日本語](README.ja.md)
 
+[![CI](https://github.com/zaochuan5854/twitch-comment-overlay/actions/workflows/ci.yml/badge.svg)](https://github.com/zaochuan5854/twitch-comment-overlay/actions/workflows/ci.yml)
+
 ## 1. これは何か
 
 Twitch のチャットコメントを、他のアプリの上にニコニコ動画風に流すネイティブ Android アプリ (Kotlin) です。**最優先の設計目標は低消費電力**で、描画・フレームタイミング・設定は描画回数と起床回数を最小限にするように作られています。
@@ -122,7 +124,21 @@ cd twitch-comment-overlay
 scripts/power/install_benchmark.sh --serial <XIG05 のシリアル>
 ```
 
-リリース署名はまだ設定されていません。GitHub Actions による署名済みリリースを予定しています。
+### リリース
+
+署名済み APK は [Releases](https://github.com/zaochuan5854/twitch-comment-overlay/releases) からダウンロードできます。
+
+リリースを作るには、コミットにタグを付けて push します:
+
+```bash
+git tag v1.0.0 && git push origin v1.0.0
+```
+
+タグを push するとリリースワークフローが実行され、タグから求めた `versionName` と `versionCode` で署名済み APK をビルドし、署名を検証して、APK と SHA-256 チェックサムを添えた GitHub Release を作成します。
+
+[Actions](https://github.com/zaochuan5854/twitch-comment-overlay/actions) タブから **Release** ワークフローを `dry_run` 有効で手動実行すると、リリースを作成せずに確認できます。署名済み APK をビルドして署名を検証し、APK とチェックサムをワークフローの成果物としてアップロードします。
+
+リリース署名には GitHub Actions のリポジトリシークレットを使います。ローカルで `ANDROID_KEYSTORE_*` 環境変数を設定しない場合、`assembleRelease` は未署名の APK を作成します。
 
 ## 7. プロジェクト構成
 
