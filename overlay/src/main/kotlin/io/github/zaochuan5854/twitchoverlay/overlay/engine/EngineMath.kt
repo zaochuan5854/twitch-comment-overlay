@@ -99,6 +99,21 @@ object EngineMath {
     }
 
     /**
+     * 目標 fps [fps] を、今の vsync 周期 [vsyncPeriodNanos] の整数倍 (最低 1 周期) に丸めた目標間隔。
+     *
+     * fps はハードウェアの最大リフレッシュレートを整数で割った値だが、`Surface.setFrameRate` の結果
+     * 画面のモード自体が下がることがある (120Hz パネルで 60fps を要求すると 60Hz になる)。
+     * 「divisor × 今の vsync 周期」だとそのとき 30fps に落ちるので、今の周期で何 vsync ごとに
+     * 描けば目標 fps になるかを四捨五入で求める。
+     */
+    fun vsyncAlignedIntervalNanos(fps: Float, vsyncPeriodNanos: Long): Long {
+        require(vsyncPeriodNanos > 0L) { "vsyncPeriodNanos must be positive: $vsyncPeriodNanos" }
+        val ideal = targetIntervalNanos(fps)
+        val vsyncs = ((ideal + vsyncPeriodNanos / 2) / vsyncPeriodNanos).coerceAtLeast(1L)
+        return vsyncPeriodNanos * vsyncs
+    }
+
+    /**
      * フレームを間引く (描かない vsync でエンジンスレッドを起こさない) 価値があるか。
      *
      * 目標間隔 (`1e9 / fps`) が vsync 周期より長い、つまり設定 fps が画面のリフレッシュレートより

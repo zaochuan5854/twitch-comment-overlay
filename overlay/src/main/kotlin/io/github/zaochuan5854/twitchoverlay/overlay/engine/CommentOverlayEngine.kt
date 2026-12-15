@@ -422,7 +422,7 @@ class CommentOverlayEngine(
     private fun resolvedTargetIntervalNanos(resolved: EffectiveOverlaySettings): Long {
         val periodNanos = appliedVsyncPeriodNanos
         if (periodNanos > 0L) {
-            return EngineMath.targetIntervalNanos(resolved.frameRateDivisor, periodNanos)
+            return EngineMath.vsyncAlignedIntervalNanos(resolved.fps, periodNanos)
         }
         return EngineMath.targetIntervalNanos(resolved.fps)
     }

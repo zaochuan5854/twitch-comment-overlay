@@ -385,4 +385,21 @@ class EngineMathTest {
         assertEquals(60, drawn.size)
         assertTrue(steps.all { it == 2L })
     }
+
+    @Test
+    fun vsyncAlignedIntervalFollowsCurrentDisplayMode() {
+        val p120 = 8_353_000L // XIG05 の実測 120Hz 周期
+        val p60 = 16_666_667L
+        // 120Hz のまま: 60fps は 2 vsync、30fps は 4 vsync、120fps は 1 vsync。
+        assertEquals(p120 * 2, EngineMath.vsyncAlignedIntervalNanos(60f, p120))
+        assertEquals(p120 * 4, EngineMath.vsyncAlignedIntervalNanos(30f, p120))
+        assertEquals(p120, EngineMath.vsyncAlignedIntervalNanos(120f, p120))
+        // setFrameRate(60) で画面が 60Hz に下がっても 60fps のまま (30fps に落ちない)。
+        assertEquals(p60, EngineMath.vsyncAlignedIntervalNanos(60f, p60))
+        assertEquals(p60 * 2, EngineMath.vsyncAlignedIntervalNanos(30f, p60))
+        // 画面より高い fps は 1 vsync に丸める。
+        assertEquals(p60, EngineMath.vsyncAlignedIntervalNanos(120f, p60))
+        // 90Hz パネルの 30fps (1/3) は 3 vsync。
+        assertEquals(11_111_111L * 3, EngineMath.vsyncAlignedIntervalNanos(30f, 11_111_111L))
+    }
 }
