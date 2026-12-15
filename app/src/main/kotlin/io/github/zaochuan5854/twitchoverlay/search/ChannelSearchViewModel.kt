@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import io.github.zaochuan5854.twitchoverlay.overlay.OverlaySettingsStore
 import io.github.zaochuan5854.twitchoverlay.recent.RecentChannel
 import io.github.zaochuan5854.twitchoverlay.recent.RecentChannelsRepository
 import io.github.zaochuan5854.twitchoverlay.twitch.search.ChannelSearch
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -32,6 +34,7 @@ data class ChannelSearchUiState(
 class ChannelSearchViewModel(
     private val channelSearch: ChannelSearch,
     private val recentChannelsRepository: RecentChannelsRepository,
+    private val accessibilityPromptStore: OverlaySettingsStore? = null,
 ) : ViewModel() {
 
     private val query = MutableStateFlow("")
@@ -137,6 +140,22 @@ class ChannelSearchViewModel(
         }
     }
 
+    /** 互換モードの初回説明を表示済みか。保存先が無い (テストなど) 場合は true。 */
+    suspend fun isAccessibilityPromptShown(): Boolean {
+        val store = accessibilityPromptStore ?: return true
+        return runCatching { store.accessibilityPromptShown.first() }.getOrDefault(true)
+    }
+
+    /** 互換モードの初回説明を表示済みとして保存する。 */
+    suspend fun markAccessibilityPromptShown() {
+        val store = accessibilityPromptStore ?: return
+        try {
+            store.markAccessibilityPromptShown()
+        } catch (e: Exception) {
+            // 保存に失敗しても開始は続ける。
+        }
+    }
+
     companion object {
         const val SEARCH_DEBOUNCE_MS = 300L
         const val MAX_RECENT_CHANNELS = 10
@@ -144,9 +163,14 @@ class ChannelSearchViewModel(
         fun factory(
             channelSearch: ChannelSearch,
             recentChannelsRepository: RecentChannelsRepository,
+            accessibilityPromptStore: OverlaySettingsStore? = null,
         ): ViewModelProvider.Factory = viewModelFactory {
             initializer {
-                ChannelSearchViewModel(channelSearch, recentChannelsRepository)
+                ChannelSearchViewModel(
+                    channelSearch,
+                    recentChannelsRepository,
+                    accessibilityPromptStore,
+                )
             }
         }
     }

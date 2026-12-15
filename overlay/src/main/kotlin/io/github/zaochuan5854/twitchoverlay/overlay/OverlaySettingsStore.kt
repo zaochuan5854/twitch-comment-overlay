@@ -27,6 +27,16 @@ class OverlaySettingsStore(context: Context) {
         .map { p -> read(p).coerced() }
         .distinctUntilChanged()
 
+    /** 互換モードの初回説明を表示したか (`accessibility_prompt_shown`)。 */
+    val accessibilityPromptShown: Flow<Boolean> = dataStore.data
+        .map { p -> p[ACCESSIBILITY_PROMPT_SHOWN] ?: false }
+        .distinctUntilChanged()
+
+    /** 互換モードの初回説明を表示済みとして記録する。 */
+    suspend fun markAccessibilityPromptShown() {
+        dataStore.edit { p -> p[ACCESSIBILITY_PROMPT_SHOWN] = true }
+    }
+
     suspend fun update(transform: (OverlaySettings) -> OverlaySettings) {
         dataStore.edit { p ->
             val next = transform(read(p)).coerced()
@@ -81,5 +91,6 @@ class OverlaySettingsStore(context: Context) {
         val CUSTOM_SHOW_EMOTES = booleanPreferencesKey("custom_show_emotes")
         val CUSTOM_ADPF = booleanPreferencesKey("custom_adpf_enabled")
         val CUSTOM_LOW_RESOLUTION = booleanPreferencesKey("custom_low_resolution")
+        val ACCESSIBILITY_PROMPT_SHOWN = booleanPreferencesKey("accessibility_prompt_shown")
     }
 }

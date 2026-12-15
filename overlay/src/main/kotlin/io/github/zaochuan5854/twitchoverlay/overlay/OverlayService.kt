@@ -56,6 +56,7 @@ class OverlayService : LifecycleService() {
     private var paused: Boolean = false
     private var screenInteractive: Boolean = true
     private var foregroundStarted: Boolean = false
+    private var accessibilityService: OverlayAccessibilityService? = null
 
     private lateinit var rasterizer: DefaultCommentRasterizer
     private lateinit var chatClient: TwitchChatClient
@@ -107,6 +108,27 @@ class OverlayService : LifecycleService() {
                 overlayWindow.setOpacityPercent(newSettings.opacityPercent)
                 engine?.updateSettings(newSettings)
             }
+        }
+        serviceScope.launch {
+            OverlayAccessibilityState.service.collect { service ->
+                onAccessibilityServiceChanged(service)
+            }
+        }
+    }
+
+    /**
+     * 互換モード (アクセシビリティサービス) の接続状態が変わったら、ウィンドウを適切な種類に
+     * 切り替える。表示中ならエンジンとレンダラはそのままに、新しいウィンドウへ View / Surface を
+     * 付け直す。
+     */
+    private fun onAccessibilityServiceChanged(service: OverlayAccessibilityService?) {
+        if (accessibilityService === service) return
+        accessibilityService = service
+        val wasAttached = overlayWindow.isAttached
+        overlayWindow.setAccessibilityHost(service)
+        Log.i(TAG, "Accessibility overlay mode: ${service != null}")
+        if (wasAttached && !paused) {
+            showRenderer()
         }
     }
 

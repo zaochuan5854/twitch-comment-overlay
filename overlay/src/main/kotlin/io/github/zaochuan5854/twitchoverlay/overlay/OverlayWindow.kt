@@ -1,5 +1,6 @@
 package io.github.zaochuan5854.twitchoverlay.overlay
 
+import android.accessibilityservice.AccessibilityService
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Color
@@ -16,7 +17,11 @@ import android.view.ViewGroup
 import android.view.WindowManager
 
 /**
- * `TYPE_APPLICATION_OVERLAY` の透過ウィンドウを管理する。
+ * オーバーレイウィンドウを管理する。
+ *
+ * 通常は `TYPE_APPLICATION_OVERLAY`、互換モード ([setAccessibilityHost]) では
+ * アクセシビリティサービスの Context を使って `TYPE_ACCESSIBILITY_OVERLAY` にする。
+ * どちらもフラグ (`FLAG_NOT_TOUCHABLE` など) は同じ。
  *
  * 幅は画面幅、高さは画面高さ × 表示範囲 %。画面サイズは [WindowManager.currentWindowMetrics] から取る。
  *
@@ -27,11 +32,10 @@ import android.view.WindowManager
  */
 internal class OverlayWindow(context: Context) {
     private val appContext = context.applicationContext
-    private val windowManager = appContext.getSystemService(WindowManager::class.java)
     private val maxOverlayAlpha: Float = maximumOverlayAlpha(appContext)
-    private val dialogContext by lazy {
-        ContextThemeWrapper(appContext, R.style.Theme_OverlayWindow)
-    }
+    private var hostContext: Context = appContext
+    private var windowManager: WindowManager = appContext.getSystemService(WindowManager::class.java)
+    private var accessibilityMode: Boolean = false
 
     private var view: View? = null
     private var dialog: Dialog? = null
@@ -45,6 +49,23 @@ internal class OverlayWindow(context: Context) {
 
     val isAttached: Boolean
         get() = attachedView != null
+
+    /**
+     * ウィンドウを追加するホストを切り替える。
+     *
+     * [service] が null なら通常の `TYPE_APPLICATION_OVERLAY` (アプリの Context)、
+     * 非 null なら [service] の Context を使う `TYPE_ACCESSIBILITY_OVERLAY` になる。
+     * 切り替え時に表示中なら、呼び出し側が改めて表示し直す前提で旧ウィンドウを隠す。
+     */
+    fun setAccessibilityHost(service: AccessibilityService?) {
+        val newMode = service != null
+        val newHost: Context = service ?: appContext
+        if (accessibilityMode == newMode && hostContext === newHost) return
+        if (isAttached) hide()
+        accessibilityMode = newMode
+        hostContext = newHost
+        windowManager = newHost.getSystemService(WindowManager::class.java)
+    }
 
     /**
      * [content] (描画の View) をウィンドウとして表示する。同じ View を表示中なら何もしない。
@@ -77,6 +98,7 @@ internal class OverlayWindow(context: Context) {
         val layoutParams = createLayoutParams(width, height)
         // 前の Dialog を dismiss してもコンテンツ View の親は外れないので、差し替え前に外す。
         detachFromParent(content)
+        val dialogContext = ContextThemeWrapper(hostContext, R.style.Theme_OverlayWindow)
         val newDialog = Dialog(dialogContext, R.style.Theme_OverlayWindow)
         try {
             val window = newDialog.window
@@ -175,7 +197,7 @@ internal class OverlayWindow(context: Context) {
     private fun updateAlphaIfAttached() {
         val existing = attachedView ?: return
         val layoutParams = params ?: return
-        val alpha = overlayWindowAlpha(maxOverlayAlpha, opacityPercent)
+        val alpha = overlayWindowAlpha(maxOverlayAlpha, opacityPercent, accessibilityMode)
         if (layoutParams.alpha == alpha) return
         layoutParams.alpha = alpha
         try {
@@ -196,7 +218,11 @@ internal class OverlayWindow(context: Context) {
         WindowManager.LayoutParams(
             width,
             height,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            if (accessibilityMode) {
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            } else {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            },
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -208,7 +234,7 @@ internal class OverlayWindow(context: Context) {
             // システムバーやカットアウト領域にも描けるよう、指定した高さをシステムインセットで
             // 切り詰めない。
             fitInsetsTypes = 0
-            alpha = overlayWindowAlpha(maxOverlayAlpha, opacityPercent)
+            alpha = overlayWindowAlpha(maxOverlayAlpha, opacityPercent, accessibilityMode)
             dimAmount = 0f
             windowAnimations = 0
         }
@@ -232,11 +258,17 @@ internal class OverlayWindow(context: Context) {
 /**
  * オーバーレイウィンドウの alpha を、入力遮蔽の上限と設定の不透明度 (%) から求める。
  *
- * 上限は 0〜1 に、不透明度は [OverlaySettings.OPACITY_RANGE] に丸める。
+ * 通常モードでは上限は 0〜1 に、不透明度は [OverlaySettings.OPACITY_RANGE] に丸める。
  * 実際の alpha は「上限 × 不透明度」になる。
+ * [accessibilityMode] が true のときは信頼できるオーバーレイ
+ * (`TYPE_ACCESSIBILITY_OVERLAY`) なので上限を 1 とする。
  */
-internal fun overlayWindowAlpha(maxObscuringOpacity: Float, opacityPercent: Int): Float {
-    val max = maxObscuringOpacity.coerceIn(0f, 1f)
+internal fun overlayWindowAlpha(
+    maxObscuringOpacity: Float,
+    opacityPercent: Int,
+    accessibilityMode: Boolean = false,
+): Float {
+    val max = if (accessibilityMode) 1f else maxObscuringOpacity.coerceIn(0f, 1f)
     val percent = opacityPercent.coerceIn(OverlaySettings.OPACITY_RANGE)
     return max * percent / 100f
 }

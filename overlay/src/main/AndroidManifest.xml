@@ -16,6 +16,18 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Displays a transparent overlay of live Twitch chat comments over other apps while the user is viewing them." />
         </service>
+        <service
+            android:name="io.github.zaochuan5854.twitchoverlay.overlay.OverlayAccessibilityService"
+            android:exported="true"
+            android:label="@string/overlay_accessibility_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/overlay_accessibility_service" />
+        </service>
     </application>
 
 </manifest>
