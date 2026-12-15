@@ -5,9 +5,9 @@ import io.github.zaochuan5854.twitchoverlay.twitch.search.ChannelSearchResult
 import io.github.zaochuan5854.twitchoverlay.twitch.search.LiveStream
 
 /**
- * 開発用のダミー検索実装。本物の GqlChannelSearch ができるまで差し込む。
+ * テスト用のダミー検索実装。
  *
- * テストからも検索結果や例外を差し替えて使えるように [onSearch] を受け取る。
+ * [onSearch] で検索結果や例外を差し替えられる。
  */
 class FakeChannelSearch(
     private val onSearch: suspend (String) -> List<ChannelSearchResult> = { DEFAULT_RESULTS },

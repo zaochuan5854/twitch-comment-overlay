@@ -23,36 +23,11 @@ object EngineMath {
     fun nanosToSeconds(nanos: Long): Double = nanos / NANOS_PER_SECOND.toDouble()
 
     /**
-     * 設定 fps で描くための最小間隔 (ナノ秒)。
-     * `1e9 / fps` から [marginNanos] を引いた値。
-     */
-    fun frameIntervalNanos(fps: Int, marginNanos: Long = DEFAULT_FRAME_MARGIN_NANOS): Long {
-        require(fps > 0) { "fps must be positive: $fps" }
-        return (NANOS_PER_SECOND / fps - marginNanos).coerceAtLeast(0L)
-    }
-
-    /**
      * 今回の vsync [frameTimeNanos] で描くべきか。
      *
-     * 前回描いた vsync [lastDrawnFrameTimeNanos] から設定 fps の間隔
-     * (`1e9 / fps` から [marginNanos] を引いた値) 経っていなければ false。
+     * 前回描いた vsync [lastDrawnFrameTimeNanos] から目標間隔 [targetIntervalNanos]
+     * (から [marginNanos] を引いた値) 経っていなければ false。
      * まだ 1 フレームも描いていない ([NO_PREVIOUS_FRAME_NANOS]) ときは true。
-     */
-    fun shouldDrawFrame(
-        lastDrawnFrameTimeNanos: Long,
-        frameTimeNanos: Long,
-        fps: Int,
-        marginNanos: Long = DEFAULT_FRAME_MARGIN_NANOS,
-    ): Boolean = shouldDrawFrame(
-        lastDrawnFrameTimeNanos = lastDrawnFrameTimeNanos,
-        frameTimeNanos = frameTimeNanos,
-        targetIntervalNanos = targetIntervalNanos(fps),
-        marginNanos = marginNanos,
-    )
-
-    /**
-     * [shouldDrawFrame] の目標間隔 (ナノ秒) を直接渡す版。
-     * プリセットの frame-rate divisor d では d × 実測 vsync 周期を渡す。
      */
     fun shouldDrawFrame(
         lastDrawnFrameTimeNanos: Long,
@@ -76,26 +51,10 @@ object EngineMath {
         return period.toLong().coerceAtLeast(1L)
     }
 
-    /** 設定 fps [fps] で描くときの目標間隔 (`1e9 / fps`、ナノ秒)。 */
-    fun targetIntervalNanos(fps: Int): Long {
-        require(fps > 0) { "fps must be positive: $fps" }
-        return NANOS_PER_SECOND / fps
-    }
-
     /** 非整数 fps も含めた目標間隔 (`1e9 / fps`、ナノ秒)。 */
     fun targetIntervalNanos(fps: Float): Long {
         require(fps > 0f && fps.isFinite()) { "fps must be positive and finite: $fps" }
         return (NANOS_PER_SECOND / fps.toDouble()).toLong()
-    }
-
-    /**
-     * 画面のリフレッシュレートを整数 [divisor] で割った fps の目標間隔。
-     * 実測 vsync 周期の整数倍なので、端数を持ち越さずフレーム間隔が揃う。
-     */
-    fun targetIntervalNanos(divisor: Int, vsyncPeriodNanos: Long): Long {
-        require(divisor > 0) { "divisor must be positive: $divisor" }
-        require(vsyncPeriodNanos > 0L) { "vsyncPeriodNanos must be positive: $vsyncPeriodNanos" }
-        return vsyncPeriodNanos * divisor.toLong()
     }
 
     /**
@@ -114,40 +73,15 @@ object EngineMath {
     }
 
     /**
-     * フレームを間引く (描かない vsync でエンジンスレッドを起こさない) 価値があるか。
-     *
-     * 目標間隔 (`1e9 / fps`) が vsync 周期より長い、つまり設定 fps が画面のリフレッシュレートより
-     * 低いときに true。vsync 周期が不明 ([vsyncPeriodNanos] が 0) のときや、fps がリフレッシュレート
-     * 以上 (毎 vsync 描く) のときは false。
-     */
-    fun canPaceFrames(fps: Int, vsyncPeriodNanos: Long): Boolean {
-        if (vsyncPeriodNanos <= 0L) return false
-        return targetIntervalNanos(fps) > vsyncPeriodNanos
-    }
-
-    /**
      * 次のフレームコールバックを遅らせる時間 (ミリ秒、切り捨て)。0 なら通常どおり次の vsync を待つ
      * ([android.view.Choreographer.postFrameCallback])。
      *
-     * 最後に描いた vsync [lastDrawnFrameTimeNanos] から目標間隔 (`1e9 / fps`) だけ進んだ時刻の
-     * vsync 周期の半分だけ手前まで寝る。手前で起きて次の vsync を要求するので、狙った vsync で
-     * フレームコールバックが来る。
-     * まだ 1 フレームも描いていない・間引きが不要 (fps ≥ リフレッシュレート)・既に起きる予定時刻を
+     * 最後に描いた vsync [lastDrawnFrameTimeNanos] から目標間隔 [targetIntervalNanos] だけ進んだ
+     * 時刻の vsync 周期の半分だけ手前まで寝る。手前で起きて次の vsync を要求するので、狙った
+     * vsync でフレームコールバックが来る。
+     * まだ 1 フレームも描いていない・間引きが不要 (目標間隔が vsync 周期以下)・既に起きる予定時刻を
      * 過ぎているときは 0。
      */
-    fun framePacingDelayMillis(
-        lastDrawnFrameTimeNanos: Long,
-        nowNanos: Long,
-        fps: Int,
-        vsyncPeriodNanos: Long,
-    ): Int = framePacingDelayMillis(
-        lastDrawnFrameTimeNanos = lastDrawnFrameTimeNanos,
-        nowNanos = nowNanos,
-        targetIntervalNanos = targetIntervalNanos(fps),
-        vsyncPeriodNanos = vsyncPeriodNanos,
-    )
-
-    /** [framePacingDelayMillis] の目標間隔 (ナノ秒) を直接渡す版。 */
     fun framePacingDelayMillis(
         lastDrawnFrameTimeNanos: Long,
         nowNanos: Long,
