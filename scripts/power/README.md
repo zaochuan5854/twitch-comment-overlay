@@ -105,6 +105,9 @@ scripts/power/measure.sh test_canvas10 canvas 10 20 5
 
 - `label` は結果ファイル名に使われる (`[A-Za-z0-9._-]` 以外は `_` に置換)。
 - `--serial <serial>` でシリアルを明示指定できる。
+- 環境変数 `POWER_FPS=<30|60|90|120>` を指定すると、オーバーレイ開始時に `--ei fps` を渡す。
+  省略時は指定しない (端末の保存値のまま)。指定した計測は終了時に fps を 60 に戻す。
+  結果 JSON の `conditions.fps` に記録される (未指定なら `null`)。
 - 何度も計測を続ける場合は電池残量・温度の変化に注意し、`run_matrix.sh` のように交互の順で回す。
 - 出力は `scripts/power/results/<日時>_<label>.json` と同名の `.pftrace`。
   標準出力の最後に `RESULT_JSON=<path>` を出す。充電中など無効な結果には警告と `INVALID` が付く。
@@ -116,6 +119,11 @@ scripts/power/run_matrix.sh [duration_s=300] [warmup_s=60]
 ```
 
 - 条件: `none` (ベースライン)、`gl` と `canvas` の rate 1 / 10 / 30 の 7 条件を各 2 回。
+- 環境変数 `MATRIX_RENDERERS` で対象を絞れる (既定 `"none gl canvas"`。例: `MATRIX_RENDERERS="none gl"`)。
+- 環境変数 `MATRIX_FPS` (例: `"60 120"`) を指定すると、`gl`/`canvas` の各 rate を fps ごとに測る
+  (ラベルは `gl_10_fps60_r1`、表の条件名は `gl rate=10 fps=60`)。`none` は fps に依らないので 1 条件のまま。
+  省略時は従来どおり fps を指定しない。
+  例: `MATRIX_RENDERERS="none gl" MATRIX_FPS="60 120" bash scripts/power/run_matrix.sh 180 60`
 - 順番による偏りを減らすため、前半は順方向、後半は逆方向で回す:
   `none, gl1, gl10, gl30, canvas1, canvas10, canvas30, canvas30, canvas10, canvas1, gl30, gl10, gl1, none`
 - 最後に条件ごとの平均電力、ベースラインとの差 (mW)、CPU 秒/分、リフレッシュレート、合成方式の
@@ -142,7 +150,7 @@ python3 scripts/power/analyze.py <trace.pftrace> --out summary.json
 
 | 項目 | 意味 |
 | --- | --- |
-| `conditions.renderer` / `rate` / `duration_s` / `warmup_s` | 計測条件 |
+| `conditions.renderer` / `rate` / `fps` / `duration_s` / `warmup_s` | 計測条件 (`fps` は `POWER_FPS` 未指定なら `null`) |
 | `valid` / `invalid_reasons` | 有効かどうか。充電中は `charging` で無効 |
 | `charging` / `battery_state` | 計測前後の `dumpsys battery` (AC/USB/Wireless powered、status、level、voltage、temperature)。前後どちらかが充電中なら無効 |
 | `avg_current_ma` | 平均電流の大きさ (mA)。`avg_signed_current_ma` に符号付き平均も残す |

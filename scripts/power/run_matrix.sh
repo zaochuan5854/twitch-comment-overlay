@@ -10,6 +10,9 @@
 #   canvas30, canvas10, canvas1, gl30, gl10, gl1, none
 #
 # 環境変数 MATRIX_RENDERERS で対象を絞れる (既定 "none gl canvas")。例: MATRIX_RENDERERS="none gl"
+# 環境変数 MATRIX_FPS で描画 fps を指定できる (例 "60 120"。省略時は指定なし = 従来の動作)。
+#   gl/canvas の各 rate を fps ごとに測る。ラベルは `gl_10_fps60_r1` のようになる。
+#   例: MATRIX_RENDERERS="none gl" MATRIX_FPS="60 120" bash scripts/power/run_matrix.sh 180 60
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,6 +25,9 @@ usage() {
 Usage: run_matrix.sh [duration_s=300] [warmup_s=60]
 Measure none, gl/canvas at rates 1/10/30, twice each in counterbalanced order,
 then print and save a Markdown summary table.
+Environment:
+  MATRIX_RENDERERS="none gl canvas"  対象の描画方式 (既定: すべて)
+  MATRIX_FPS="60 120"                描画 fps (省略時は指定しない = 保存値のまま)
 EOF
 }
 
@@ -53,12 +59,37 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+FPS_VALUES=()
+for f in ${MATRIX_FPS:-}; do
+  case "$f" in
+    30|60|90|120) FPS_VALUES+=("$f") ;;
+    *) echo "error: MATRIX_FPS must contain only 30, 60, 90, 120 (got '$f')" >&2; exit 2 ;;
+  esac
+done
+if [ "${#FPS_VALUES[@]}" -eq 0 ]; then
+  FPS_VALUES=("")
+fi
+
 RENDERERS=()
 RATES=()
+FPSES=()
 for r in ${MATRIX_RENDERERS:-none gl canvas}; do
   case "$r" in
-    none) RENDERERS+=(none); RATES+=(0) ;;
-    gl|canvas) RENDERERS+=("$r" "$r" "$r"); RATES+=(1 10 30) ;;
+    none)
+      # ベースライン (オーバーレイ停止) は fps に依らないので 1 条件だけ。
+      RENDERERS+=(none)
+      RATES+=(0)
+      FPSES+=("")
+      ;;
+    gl|canvas)
+      for rate in 1 10 30; do
+        for f in "${FPS_VALUES[@]}"; do
+          RENDERERS+=("$r")
+          RATES+=("$rate")
+          FPSES+=("$f")
+        done
+      done
+      ;;
     *) echo "error: unknown renderer in MATRIX_RENDERERS: $r" >&2; exit 2 ;;
   esac
 done
@@ -66,21 +97,23 @@ COUNT=${#RENDERERS[@]}
 RESULT_FILES=()
 
 run_one() {
-  local renderer="$1" rate="$2" rep="$3"
+  local renderer="$1" rate="$2" fps="$3" rep="$4"
   local label
   if [ "$renderer" = "none" ]; then
     label="none_r${rep}"
+  elif [ -n "$fps" ]; then
+    label="${renderer}_${rate}_fps${fps}_r${rep}"
   else
     label="${renderer}_${rate}_r${rep}"
   fi
 
   echo
   echo "================================================================" >&2
-  echo "[matrix][$((RUN_INDEX + 1))/$((COUNT * 2))] $label (renderer=$renderer rate=$rate)" >&2
+  echo "[matrix][$((RUN_INDEX + 1))/$((COUNT * 2))] $label (renderer=$renderer rate=$rate fps=${fps:-default})" >&2
   echo "================================================================" >&2
 
   local log="$TMP_DIR/${label}.log"
-  if ! "$SCRIPT_DIR/measure.sh" "$label" "$renderer" "$rate" "$DURATION_S" "$WARMUP_S" 2>&1 | tee "$log"; then
+  if ! POWER_FPS="$fps" "$SCRIPT_DIR/measure.sh" "$label" "$renderer" "$rate" "$DURATION_S" "$WARMUP_S" 2>&1 | tee "$log"; then
     echo "error: measure.sh failed for label=$label" >&2
     exit 1
   fi
@@ -97,11 +130,11 @@ run_one() {
 RUN_INDEX=0
 # 前半 (順方向)
 for ((i = 0; i < COUNT; i++)); do
-  run_one "${RENDERERS[$i]}" "${RATES[$i]}" 1
+  run_one "${RENDERERS[$i]}" "${RATES[$i]}" "${FPSES[$i]}" 1
 done
 # 後半 (逆方向)
 for ((i = COUNT - 1; i >= 0; i--)); do
-  run_one "${RENDERERS[$i]}" "${RATES[$i]}" 2
+  run_one "${RENDERERS[$i]}" "${RATES[$i]}" "${FPSES[$i]}" 2
 done
 
 STAMP="$(date '+%Y%m%d-%H%M%S')"
@@ -122,23 +155,36 @@ for path in result_paths:
     with open(path, "r", encoding="utf-8") as f:
         results.append(json.load(f))
 
-order = [
-    ("none", 0.0, "none (ベースライン)"),
-    ("gl", 1.0, "gl rate=1"),
-    ("gl", 10.0, "gl rate=10"),
-    ("gl", 30.0, "gl rate=30"),
-    ("canvas", 1.0, "canvas rate=1"),
-    ("canvas", 10.0, "canvas rate=10"),
-    ("canvas", 30.0, "canvas rate=30"),
-]
+def condition_key(r):
+    c = r["conditions"]
+    fps = c.get("fps")
+    return (c["renderer"], float(c["rate"]), None if fps is None else int(fps))
+
+
+def condition_title(key):
+    renderer, rate, fps = key
+    if renderer == "none":
+        return "none (ベースライン)"
+    title = "%s rate=%s" % (renderer, ("%g" % rate))
+    if fps is not None:
+        title += " fps=%d" % fps
+    return title
+
 
 groups = {}
 for r in results:
-    key = (r["conditions"]["renderer"], float(r["conditions"]["rate"]))
-    groups.setdefault(key, []).append(r)
+    groups.setdefault(condition_key(r), []).append(r)
 
-# MATRIX_RENDERERS で絞ったときは、計測していない条件を表に出さない。
-order = [o for o in order if (o[0], o[1]) in groups]
+renderer_rank = {"none": 0, "gl": 1, "canvas": 2}
+
+
+def order_key(key):
+    renderer, rate, fps = key
+    return (renderer_rank.get(renderer, 9), rate, -1 if fps is None else fps)
+
+
+# MATRIX_RENDERERS / MATRIX_FPS で絞ったときは、計測していない条件を表に出さない。
+order = sorted(groups.keys(), key=order_key)
 
 
 def mean_of(runs, key):
@@ -182,8 +228,7 @@ def validity_text(runs):
 
 
 summary = {}
-for renderer, rate, _ in order:
-    key = (renderer, rate)
+for key in order:
     runs = groups.get(key, [])
     used = choose_runs(runs)
     summary[key] = {
@@ -196,12 +241,21 @@ for renderer, rate, _ in order:
         "validity": validity_text(runs),
     }
 
-baseline = summary.get(("none", 0.0), {}).get("avg_power_mw")
+baseline = next(
+    (info["avg_power_mw"] for key, info in summary.items() if key[0] == "none"),
+    None,
+)
+
+fps_values = sorted({key[2] for key in order if key[2] is not None})
+condition_line = "- 条件: none (ベースライン), gl/canvas × rate 1/10/30"
+if fps_values:
+    condition_line += " × fps " + "/".join(str(v) for v in fps_values)
+condition_line += " (各 2 回、順方向→逆方向の交互)"
 
 lines = []
 lines.append("# 消費電力 計測結果")
 lines.append("")
-lines.append("- 条件: none (ベースライン), gl/canvas × rate 1/10/30 (各 2 回、順方向→逆方向の交互)")
+lines.append(condition_line)
 lines.append("- warmup: %ss / duration: %ss" % (warmup_s, duration_s))
 lines.append("- 試行数: %d" % len(results))
 transports = sorted({r["device"]["transport"] for r in results})
@@ -214,8 +268,9 @@ lines.append("| 条件 | 平均電力 (mW) | ベースライン差 (mW) | CPU (�
 lines.append("| --- | ---: | ---: | ---: | ---: | --- | --- |")
 
 any_invalid = False
-for renderer, rate, title in order:
-    key = (renderer, rate)
+for key in order:
+    renderer, rate, fps = key
+    title = condition_title(key)
     info = summary[key]
     runs = info["runs"]
     used = info["used"]
@@ -225,7 +280,7 @@ for renderer, rate, title in order:
     else:
         power_text = "%.1f" % avg_power
 
-    if key == ("none", 0.0):
+    if renderer == "none":
         diff_text = "—"
     elif avg_power is None or baseline is None:
         diff_text = "—"

@@ -8,6 +8,7 @@ object EngineMath {
     const val NO_PREVIOUS_FRAME_NANOS: Long = Long.MIN_VALUE
 
     private const val NANOS_PER_SECOND: Long = 1_000_000_000L
+    private const val NANOS_PER_MILLI: Long = 1_000_000L
 
     /**
      * fps の間引きで余裕として引く時間 (1ms)。
@@ -45,5 +46,59 @@ object EngineMath {
     ): Boolean {
         if (lastDrawnFrameTimeNanos == NO_PREVIOUS_FRAME_NANOS) return true
         return frameTimeNanos - lastDrawnFrameTimeNanos >= frameIntervalNanos(fps, marginNanos)
+    }
+
+    /**
+     * 表示中ディスプレイのリフレッシュレート [refreshRateHz] から vsync の周期 (ナノ秒) を求める。
+     * 0 以下や NaN・無限大など使えない値のときは 0 (不明) を返す。
+     */
+    fun vsyncPeriodNanos(refreshRateHz: Float): Long {
+        if (!(refreshRateHz > 0f) || refreshRateHz.isInfinite()) return 0L
+        val period = NANOS_PER_SECOND / refreshRateHz.toDouble()
+        if (!period.isFinite()) return 0L
+        return period.toLong().coerceAtLeast(1L)
+    }
+
+    /** 設定 fps [fps] で描くときの目標間隔 (`1e9 / fps`、ナノ秒)。 */
+    fun targetIntervalNanos(fps: Int): Long {
+        require(fps > 0) { "fps must be positive: $fps" }
+        return NANOS_PER_SECOND / fps
+    }
+
+    /**
+     * フレームを間引く (描かない vsync でエンジンスレッドを起こさない) 価値があるか。
+     *
+     * 目標間隔 (`1e9 / fps`) が vsync 周期より長い、つまり設定 fps が画面のリフレッシュレートより
+     * 低いときに true。vsync 周期が不明 ([vsyncPeriodNanos] が 0) のときや、fps がリフレッシュレート
+     * 以上 (毎 vsync 描く) のときは false。
+     */
+    fun canPaceFrames(fps: Int, vsyncPeriodNanos: Long): Boolean {
+        if (vsyncPeriodNanos <= 0L) return false
+        return targetIntervalNanos(fps) > vsyncPeriodNanos
+    }
+
+    /**
+     * 次のフレームコールバックを遅らせる時間 (ミリ秒、切り捨て)。0 なら通常どおり次の vsync を待つ
+     * ([android.view.Choreographer.postFrameCallback])。
+     *
+     * 最後に描いた vsync [lastDrawnFrameTimeNanos] から目標間隔 (`1e9 / fps`) だけ進んだ時刻の
+     * vsync 周期の半分だけ手前まで寝る。手前で起きて次の vsync を要求するので、狙った vsync で
+     * フレームコールバックが来る。
+     * まだ 1 フレームも描いていない・間引きが不要 (fps ≥ リフレッシュレート)・既に起きる予定時刻を
+     * 過ぎているときは 0。
+     */
+    fun framePacingDelayMillis(
+        lastDrawnFrameTimeNanos: Long,
+        nowNanos: Long,
+        fps: Int,
+        vsyncPeriodNanos: Long,
+    ): Int {
+        if (lastDrawnFrameTimeNanos == NO_PREVIOUS_FRAME_NANOS) return 0
+        if (!canPaceFrames(fps, vsyncPeriodNanos)) return 0
+        val wakeAtNanos =
+            lastDrawnFrameTimeNanos + targetIntervalNanos(fps) - vsyncPeriodNanos / 2
+        val delayNanos = wakeAtNanos - nowNanos
+        if (delayNanos <= 0L) return 0
+        return (delayNanos / NANOS_PER_MILLI).toInt()
     }
 }
