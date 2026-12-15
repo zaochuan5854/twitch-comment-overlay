@@ -23,7 +23,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * オーバーレイの動作確認・消費電力計測用の画面 (デバッグビルドのみ)。
+ * オーバーレイの動作確認・消費電力計測用の画面 (デバッグ・benchmark ビルドのみ)。
  *
  * 画面から操作するほか、adb から extras 付きで起動すると画面を出さずに操作して閉じる (計測スクリプト用):
  * ```

@@ -391,7 +391,7 @@ class OverlayService : LifecycleService() {
         internal const val EXTRA_SYNTHETIC_RATE = "io.github.zaochuan5854.twitchoverlay.overlay.extra.SYNTHETIC_RATE"
         internal const val EXTRA_PACING = "io.github.zaochuan5854.twitchoverlay.overlay.extra.PACING"
 
-        /** 既定の描画方式。消費電力の比較 (P5) の結果で決める。 */
+        /** 既定の描画方式 (OpenGL ES)。 */
         internal val DEFAULT_RENDERER = RendererKind.GL
 
         /** 既定のフレームタイミング方式。 */
