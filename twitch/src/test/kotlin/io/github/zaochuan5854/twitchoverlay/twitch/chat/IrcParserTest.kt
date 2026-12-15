@@ -93,6 +93,8 @@ class IrcParserTest {
     @Test
     fun `emote positions are unicode code points when text contains a surrogate pair emoji`() {
         // コードポイント位置: 😀=0, space=1, Kappa=2..6, space=7, PogChamp=8..15, space=16, Kappa=17..21
+        // Twitch の emotes タグがコードポイント単位であることは実データで確認済み (2026-12-15):
+        // 本文 "😀 Kappa" に対して Twitch は `emotes=25:2-6` を送ってきた (UTF-16 単位なら 3-7 になる)。
         val text = "😀 Kappa PogChamp Kappa"
         val line =
             "@emotes=25:17-21/1902:8-15/25:2-6;id=emoji-msg " +
@@ -194,5 +196,18 @@ class IrcParserTest {
         assertNull(IrcParser.parseLine(""))
         assertNull(IrcParser.parseLine("@only-tags"))
         assertEquals(emptyList<IrcMessage>(), IrcParser.parseFrame(""))
+    }
+
+    @Test
+    fun `emote tag captured from real Twitch IRC uses code points`() {
+        // 2026-12-15 に実際の Twitch IRC で受信したタグと本文 (emotes 以外のタグは省略)。
+        val line = "@emotes=25:2-6;id=captured :u!u@u.tmi.twitch.tv PRIVMSG #channel :😀 Kappa"
+
+        val chatMessage = IrcParser.parseChatMessage(IrcParser.parseLine(line)!!)!!
+
+        assertEquals(listOf(EmoteRange(id = "25", start = 2, endInclusive = 6)), chatMessage.emotes)
+        val start = chatMessage.text.offsetByCodePoints(0, 2)
+        val end = chatMessage.text.offsetByCodePoints(0, 7)
+        assertEquals("Kappa", chatMessage.text.substring(start, end))
     }
 }
