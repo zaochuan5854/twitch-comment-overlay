@@ -11,13 +11,17 @@
 #
 # 環境変数 MATRIX_RENDERERS で対象を絞れる (既定 "none gl canvas")。例: MATRIX_RENDERERS="none gl"
 # 環境変数 MATRIX_RATES でレートを指定できる (既定 "1 10 30")。例: MATRIX_RATES="10"
+# 環境変数 MATRIX_PRESETS で電力プリセットを指定できる (performance/balance/battery/custom)。
+#   例: MATRIX_PRESETS="balance performance battery"。ラベルは `gl_10_balance_r1` のようになる。
 # 環境変数 MATRIX_FPS で描画 fps を指定できる (例 "60 120"。省略時は指定なし = 従来の動作)。
-#   gl/canvas の各 rate を fps ごとに測る。ラベルは `gl_10_fps60_r1` のようになる。
+#   fps は最も近い選択肢の約数を持つカスタムプリセットとして保存される。
+#   ラベルは `gl_10_fps60_r1` のようになる。
 # 環境変数 MATRIX_LOWRES (true/false)、MATRIX_ADPF (true/false)、
 # MATRIX_PACING (choreographer/present) も空白区切りの複数値を指定できる。
 #   ラベルは `gl_10_fps60_lowres_r1`、`gl_10_fps60_choreo_r1` のようになる。
-#   例: MATRIX_RENDERERS="none gl" MATRIX_FPS="60 120" bash scripts/power/run_matrix.sh 180 60
-#   matrix 終了時 (エラー時も含む) に保存設定を fps 60 / ADPF on / lowres off に戻す。
+#   例: MATRIX_RENDERERS="none gl" MATRIX_PRESETS="performance balance battery" \
+#       MATRIX_RATES="10 30" bash scripts/power/run_matrix.sh 180 60
+#   matrix 終了時 (エラー時も含む) に保存設定をバランス (ADPF on / lowres off) に戻す。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -37,6 +41,7 @@ then print and save a Markdown summary table.
 Environment:
   MATRIX_RENDERERS="none gl canvas"  対象の描画方式 (既定: すべて)
   MATRIX_RATES="1 10 30"             対象のレート (既定: 1 10 30)
+  MATRIX_PRESETS="performance balance battery" 電力プリセット (省略時は指定しない = 保存値のまま)
   MATRIX_FPS="60 120"                描画 fps (省略時は指定しない = 保存値のまま)
   MATRIX_LOWRES="true false"         低解像度描画 (省略時は指定しない = 保存値のまま)
   MATRIX_ADPF="true false"           ADPF ヒント (省略時は指定しない = 保存値のまま)
@@ -119,19 +124,10 @@ restore_persisted_settings() {
     echo "[matrix] WARNING: refusing to restore settings on non-XIG05 device (model='$model')" >&2
     return 0
   fi
-  echo "[matrix] restoring persisted settings: fps=60 adpf=true lowres=false" >&2
-  # lowres / ADPF には単独保存コマンドがないため、既定値付きの start を 1 回保存してから止める。
+  echo "[matrix] restoring persisted settings: preset=balance (ADPF on, lowres off)" >&2
   "$ADB_BIN" -s "$serial" shell am start -n "$ACT" \
-    --es cmd start --es channel synthetic --es renderer gl --ef rate 1 \
-    --ei fps 60 --ez adpf true --ez lowres false >/dev/null 2>&1 || true
-  for i in $(seq 1 25); do
-    if "$ADB_BIN" -s "$serial" shell dumpsys activity services "$PKG" 2>/dev/null | grep -q 'OverlayService'; then
-      break
-    fi
-    sleep 0.2
-  done
-  "$ADB_BIN" -s "$serial" shell am start -n "$ACT" --es cmd stop >/dev/null 2>&1 || true
-  sleep 0.5
+    --es cmd preset --es preset balance >/dev/null 2>&1 || true
+  sleep 1
   "$ADB_BIN" -s "$serial" shell am force-stop "$PKG" >/dev/null 2>&1 || true
 }
 
@@ -147,12 +143,27 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+PRESET_VALUES=()
+for p in ${MATRIX_PRESETS:-}; do
+  case "$p" in
+    performance|balance|battery|custom) PRESET_VALUES+=("$p") ;;
+    *)
+      echo "error: MATRIX_PRESETS must contain only performance, balance, battery, custom (got '$p')" >&2
+      exit 2
+      ;;
+  esac
+done
+if [ "${#PRESET_VALUES[@]}" -eq 0 ]; then
+  PRESET_VALUES=("")
+fi
+
 FPS_VALUES=()
 for f in ${MATRIX_FPS:-}; do
-  case "$f" in
-    30|60|90|120) FPS_VALUES+=("$f") ;;
-    *) echo "error: MATRIX_FPS must contain only 30, 60, 90, 120 (got '$f')" >&2; exit 2 ;;
-  esac
+  if ! printf '%s' "$f" | grep -Eq '^[0-9]+$' || [ "$f" -lt 1 ]; then
+    echo "error: MATRIX_FPS must contain only positive integers (got '$f')" >&2
+    exit 2
+  fi
+  FPS_VALUES+=("$f")
 done
 if [ "${#FPS_VALUES[@]}" -eq 0 ]; then
   FPS_VALUES=("")
@@ -204,6 +215,7 @@ fi
 
 RENDERERS=()
 RATES=()
+PRESETS=()
 FPSES=()
 LOWRESES=()
 ADPFES=()
@@ -214,6 +226,7 @@ for r in ${MATRIX_RENDERERS:-none gl canvas}; do
       # ベースライン (オーバーレイ停止) は描画条件に依らないので 1 条件だけ。
       RENDERERS+=(none)
       RATES+=(0)
+      PRESETS+=("")
       FPSES+=("")
       LOWRESES+=("")
       ADPFES+=("")
@@ -221,16 +234,19 @@ for r in ${MATRIX_RENDERERS:-none gl canvas}; do
       ;;
     gl|canvas)
       for rate in "${RATE_VALUES[@]}"; do
-        for f in "${FPS_VALUES[@]}"; do
-          for lowres in "${LOWRES_VALUES[@]}"; do
-            for adpf in "${ADPF_VALUES[@]}"; do
-              for pacing in "${PACING_VALUES[@]}"; do
-                RENDERERS+=("$r")
-                RATES+=("$rate")
-                FPSES+=("$f")
-                LOWRESES+=("$lowres")
-                ADPFES+=("$adpf")
-                PACINGS+=("$pacing")
+        for preset in "${PRESET_VALUES[@]}"; do
+          for f in "${FPS_VALUES[@]}"; do
+            for lowres in "${LOWRES_VALUES[@]}"; do
+              for adpf in "${ADPF_VALUES[@]}"; do
+                for pacing in "${PACING_VALUES[@]}"; do
+                  RENDERERS+=("$r")
+                  RATES+=("$rate")
+                  PRESETS+=("$preset")
+                  FPSES+=("$f")
+                  LOWRESES+=("$lowres")
+                  ADPFES+=("$adpf")
+                  PACINGS+=("$pacing")
+                done
               done
             done
           done
@@ -245,12 +261,15 @@ RESULT_FILES=()
 RESTORE_NEEDED=1
 
 label_for() {
-  local renderer="$1" rate="$2" fps="$3" lowres="$4" adpf="$5" pacing="$6" rep="$7"
+  local renderer="$1" rate="$2" preset="$3" fps="$4" lowres="$5" adpf="$6" pacing="$7" rep="$8"
   local label
   if [ "$renderer" = "none" ]; then
     label="none_r${rep}"
   else
     label="${renderer}_${rate}"
+    if [ -n "$preset" ]; then
+      label="${label}_${preset}"
+    fi
     if [ -n "$fps" ]; then
       label="${label}_fps${fps}"
     fi
@@ -269,17 +288,17 @@ label_for() {
 }
 
 run_one() {
-  local renderer="$1" rate="$2" fps="$3" lowres="$4" adpf="$5" pacing="$6" rep="$7"
+  local renderer="$1" rate="$2" preset="$3" fps="$4" lowres="$5" adpf="$6" pacing="$7" rep="$8"
   local label
-  label="$(label_for "$renderer" "$rate" "$fps" "$lowres" "$adpf" "$pacing" "$rep")"
+  label="$(label_for "$renderer" "$rate" "$preset" "$fps" "$lowres" "$adpf" "$pacing" "$rep")"
 
   echo
   echo "================================================================" >&2
-  echo "[matrix][$((RUN_INDEX + 1))/$((COUNT * 2))] $label (renderer=$renderer rate=$rate fps=${fps:-default} lowres=${lowres:-default} adpf=${adpf:-default} pacing=${pacing:-default})" >&2
+  echo "[matrix][$((RUN_INDEX + 1))/$((COUNT * 2))] $label (renderer=$renderer rate=$rate preset=${preset:-default} fps=${fps:-default} lowres=${lowres:-default} adpf=${adpf:-default} pacing=${pacing:-default})" >&2
   echo "================================================================" >&2
 
   local log="$TMP_DIR/${label}.log"
-  if ! POWER_FPS="$fps" POWER_LOWRES="$lowres" POWER_ADPF="$adpf" POWER_PACING="$pacing" \
+  if ! POWER_PRESET="$preset" POWER_FPS="$fps" POWER_LOWRES="$lowres" POWER_ADPF="$adpf" POWER_PACING="$pacing" \
       "$SCRIPT_DIR/measure.sh" "$label" "$renderer" "$rate" "$DURATION_S" "$WARMUP_S" 2>&1 | tee "$log"; then
     echo "error: measure.sh failed for label=$label" >&2
     exit 1
@@ -297,11 +316,11 @@ run_one() {
 RUN_INDEX=0
 # 前半 (順方向)
 for ((i = 0; i < COUNT; i++)); do
-  run_one "${RENDERERS[$i]}" "${RATES[$i]}" "${FPSES[$i]}" "${LOWRESES[$i]}" "${ADPFES[$i]}" "${PACINGS[$i]}" 1
+  run_one "${RENDERERS[$i]}" "${RATES[$i]}" "${PRESETS[$i]}" "${FPSES[$i]}" "${LOWRESES[$i]}" "${ADPFES[$i]}" "${PACINGS[$i]}" 1
 done
 # 後半 (逆方向)
 for ((i = COUNT - 1; i >= 0; i--)); do
-  run_one "${RENDERERS[$i]}" "${RATES[$i]}" "${FPSES[$i]}" "${LOWRESES[$i]}" "${ADPFES[$i]}" "${PACINGS[$i]}" 2
+  run_one "${RENDERERS[$i]}" "${RATES[$i]}" "${PRESETS[$i]}" "${FPSES[$i]}" "${LOWRESES[$i]}" "${ADPFES[$i]}" "${PACINGS[$i]}" 2
 done
 
 STAMP="$(date '+%Y%m%d-%H%M%S')"
@@ -324,10 +343,12 @@ for path in result_paths:
 
 def condition_key(r):
     c = r["conditions"]
+    preset = c.get("preset")
     fps = c.get("fps")
     return (
         c["renderer"],
         float(c["rate"]),
+        preset,
         None if fps is None else int(fps),
         c.get("lowres"),
         c.get("adpf"),
@@ -336,10 +357,12 @@ def condition_key(r):
 
 
 def condition_title(key):
-    renderer, rate, fps, lowres, adpf, pacing = key
+    renderer, rate, preset, fps, lowres, adpf, pacing = key
     if renderer == "none":
         return "none (ベースライン)"
     title = "%s rate=%s" % (renderer, ("%g" % rate))
+    if preset is not None:
+        title += " preset=%s" % preset
     if fps is not None:
         title += " fps=%d" % fps
     if lowres is not None:
@@ -356,13 +379,15 @@ for r in results:
     groups.setdefault(condition_key(r), []).append(r)
 
 renderer_rank = {"none": 0, "gl": 1, "canvas": 2}
+preset_rank = {"performance": 0, "balance": 1, "battery": 2, "custom": 3}
 
 
 def order_key(key):
-    renderer, rate, fps, lowres, adpf, pacing = key
+    renderer, rate, preset, fps, lowres, adpf, pacing = key
     return (
         renderer_rank.get(renderer, 9),
         rate,
+        -1 if preset is None else preset_rank.get(preset, 9),
         -1 if fps is None else fps,
         0 if lowres is False else 1 if lowres is True else 2,
         0 if adpf is False else 1 if adpf is True else 2,
@@ -433,17 +458,21 @@ baseline = next(
     None,
 )
 
-fps_values = sorted({key[2] for key in order if key[2] is not None})
+preset_values = [p for p in ["performance", "balance", "battery", "custom"]
+                 if any(key[2] == p for key in order)]
+fps_values = sorted({key[3] for key in order if key[3] is not None})
 condition_line = "- 条件: none (ベースライン), gl/canvas × rate 1/10/30"
+if preset_values:
+    condition_line += " × preset " + "/".join(preset_values)
 if fps_values:
     condition_line += " × fps " + "/".join(str(v) for v in fps_values)
-lowres_values = sorted({"true" if key[3] else "false" for key in order if key[3] is not None})
+lowres_values = sorted({"true" if key[4] else "false" for key in order if key[4] is not None})
 if lowres_values:
     condition_line += " × lowres " + "/".join(lowres_values)
-adpf_values = sorted({"true" if key[4] else "false" for key in order if key[4] is not None})
+adpf_values = sorted({"true" if key[5] else "false" for key in order if key[5] is not None})
 if adpf_values:
     condition_line += " × adpf " + "/".join(adpf_values)
-pacing_values = sorted({key[5] for key in order if key[5] is not None})
+pacing_values = sorted({key[6] for key in order if key[6] is not None})
 if pacing_values:
     condition_line += " × pacing " + "/".join(pacing_values)
 condition_line += " (各 2 回、順方向→逆方向の交互)"
@@ -465,7 +494,7 @@ lines.append("| --- | ---: | ---: | ---: | ---: | --- | --- |")
 
 any_invalid = False
 for key in order:
-    renderer, rate, fps, lowres, adpf, pacing = key
+    renderer, rate, preset, fps, lowres, adpf, pacing = key
     title = condition_title(key)
     info = summary[key]
     runs = info["runs"]

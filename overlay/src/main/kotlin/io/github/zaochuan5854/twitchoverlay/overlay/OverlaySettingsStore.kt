@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -16,6 +17,8 @@ private val Context.overlaySettingsDataStore: DataStore<Preferences> by preferen
 
 /**
  * [OverlaySettings] の保存先 (DataStore Preferences)。設定画面 (:app) が書き、オーバーレイ (:overlay) が読む。
+ *
+ * 旧バージョンの `fps` などのキーは読まない (アプリは未リリースなので移行しない)。
  */
 class OverlaySettingsStore(context: Context) {
     private val dataStore = context.applicationContext.overlaySettingsDataStore
@@ -28,47 +31,55 @@ class OverlaySettingsStore(context: Context) {
         dataStore.edit { p ->
             val next = transform(read(p)).coerced()
             p[DURATION] = next.durationSec
-            p[FPS] = next.fps
             p[TEXT_SIZE] = next.textSizeSp
             p[DISPLAY_AREA] = next.displayAreaPercent
-            p[MAX_COMMENTS] = next.maxComments
-            p[SHOW_EMOTES] = next.showEmotes
             p[TEXT_COLOR] = next.textColor
             p[OUTLINE_COLOR] = next.outlineColor
             p[OPACITY] = next.opacityPercent
-            p[ADPF] = next.adpfEnabled
-            p[LOW_RESOLUTION] = next.lowResolution
+            p[PRESET] = next.preset.name
+            p[CUSTOM_DIVISOR] = next.custom.frameRateDivisor
+            p[CUSTOM_MAX_COMMENTS] = next.custom.maxComments
+            p[CUSTOM_SHOW_EMOTES] = next.custom.showEmotes
+            p[CUSTOM_ADPF] = next.custom.adpfEnabled
+            p[CUSTOM_LOW_RESOLUTION] = next.custom.lowResolution
         }
     }
 
     private fun read(p: Preferences): OverlaySettings {
         val d = OverlaySettings()
+        val presetName = p[PRESET]
+        val preset = PowerPreset.entries.firstOrNull { it.name == presetName } ?: d.preset
+        val defaultCustom = d.custom
         return OverlaySettings(
             durationSec = p[DURATION] ?: d.durationSec,
-            fps = p[FPS] ?: d.fps,
             textSizeSp = p[TEXT_SIZE] ?: d.textSizeSp,
             displayAreaPercent = p[DISPLAY_AREA] ?: d.displayAreaPercent,
-            maxComments = p[MAX_COMMENTS] ?: d.maxComments,
-            showEmotes = p[SHOW_EMOTES] ?: d.showEmotes,
             textColor = p[TEXT_COLOR] ?: d.textColor,
             outlineColor = p[OUTLINE_COLOR] ?: d.outlineColor,
             opacityPercent = p[OPACITY] ?: d.opacityPercent,
-            adpfEnabled = p[ADPF] ?: d.adpfEnabled,
-            lowResolution = p[LOW_RESOLUTION] ?: d.lowResolution,
+            preset = preset,
+            custom = CustomPowerSettings(
+                frameRateDivisor = p[CUSTOM_DIVISOR] ?: defaultCustom.frameRateDivisor,
+                maxComments = p[CUSTOM_MAX_COMMENTS] ?: defaultCustom.maxComments,
+                showEmotes = p[CUSTOM_SHOW_EMOTES] ?: defaultCustom.showEmotes,
+                adpfEnabled = p[CUSTOM_ADPF] ?: defaultCustom.adpfEnabled,
+                lowResolution = p[CUSTOM_LOW_RESOLUTION] ?: defaultCustom.lowResolution,
+            ),
         )
     }
 
     private companion object {
         val DURATION = floatPreferencesKey("duration_sec")
-        val FPS = intPreferencesKey("fps")
         val TEXT_SIZE = floatPreferencesKey("text_size_sp")
         val DISPLAY_AREA = intPreferencesKey("display_area_percent")
-        val MAX_COMMENTS = intPreferencesKey("max_comments")
-        val SHOW_EMOTES = booleanPreferencesKey("show_emotes")
         val TEXT_COLOR = intPreferencesKey("text_color")
         val OUTLINE_COLOR = intPreferencesKey("outline_color")
         val OPACITY = intPreferencesKey("opacity_percent")
-        val ADPF = booleanPreferencesKey("adpf_enabled")
-        val LOW_RESOLUTION = booleanPreferencesKey("low_resolution")
+        val PRESET = stringPreferencesKey("power_preset")
+        val CUSTOM_DIVISOR = intPreferencesKey("custom_frame_rate_divisor")
+        val CUSTOM_MAX_COMMENTS = intPreferencesKey("custom_max_comments")
+        val CUSTOM_SHOW_EMOTES = booleanPreferencesKey("custom_show_emotes")
+        val CUSTOM_ADPF = booleanPreferencesKey("custom_adpf_enabled")
+        val CUSTOM_LOW_RESOLUTION = booleanPreferencesKey("custom_low_resolution")
     }
 }

@@ -130,7 +130,7 @@ class CanvasCommentRenderer(context: Context) : CommentRenderer {
         }
     }
 
-    override fun setFrameRate(fps: Int) {
+    override fun setFrameRate(fps: Float) {
         if (released) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             // API 35 未満ではウィンドウ側で設定する。
@@ -138,7 +138,7 @@ class CanvasCommentRenderer(context: Context) : CommentRenderer {
         }
         mainHandler.post {
             if (!released && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-                commentView.setRequestedFrameRate(fps.toFloat())
+                commentView.setRequestedFrameRate(fps)
             }
         }
     }

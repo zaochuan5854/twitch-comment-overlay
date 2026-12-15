@@ -50,8 +50,11 @@ interface CommentRenderer {
     /** すべてのコメントを解放し、画面を透明にする。 */
     fun clear()
 
-    /** 描画の上限 fps を OS に伝える (30 / 60 / 90 / 120)。間引き自体はエンジンが行う。 */
-    fun setFrameRate(fps: Int)
+    /**
+     * 描画の上限 fps を OS に伝える (解決後の fps。画面のリフレッシュレートを整数で割った値で、
+     * 82.5 のように非整数になることもある)。間引き自体はエンジンが行う。
+     */
+    fun setFrameRate(fps: Float)
 
     /** すべてのリソースを解放する。以後どのメソッドも呼ばれない。 */
     fun release()

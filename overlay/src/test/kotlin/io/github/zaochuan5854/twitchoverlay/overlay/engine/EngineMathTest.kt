@@ -353,4 +353,36 @@ class EngineMathTest {
         assertEquals(10_000L, EngineMath.nanosToUptimeMillis(nowUptime, nowNanos, nowNanos - 1L))
         assertEquals(10_000L, EngineMath.nanosToUptimeMillis(nowUptime, nowNanos, nowNanos))
     }
+
+    @Test
+    fun divisorTargetIntervalIsExactMultipleOfVsyncPeriod() {
+        val period = 8_353_333L
+        assertEquals(period * 2, EngineMath.targetIntervalNanos(divisor = 2, vsyncPeriodNanos = period))
+        assertEquals(period * 4, EngineMath.targetIntervalNanos(divisor = 4, vsyncPeriodNanos = period))
+        assertEquals(period, EngineMath.targetIntervalNanos(divisor = 1, vsyncPeriodNanos = period))
+    }
+
+    @Test
+    fun divisorPacingKeepsIntegerVsyncIntervalsEvenOnRealPeriod() {
+        val period = 8_353_333L
+        var lastDrawn = EngineMath.NO_PREVIOUS_FRAME_NANOS
+        val drawn = mutableListOf<Long>()
+        var index = 0L
+        repeat(120) {
+            val frameTime = index * period
+            if (EngineMath.shouldDrawFrame(
+                    lastDrawn,
+                    frameTime,
+                    targetIntervalNanos = period * 2,
+                )
+            ) {
+                lastDrawn = frameTime
+                drawn += index
+            }
+            index++
+        }
+        val steps = drawn.zipWithNext { a, b -> b - a }
+        assertEquals(60, drawn.size)
+        assertTrue(steps.all { it == 2L })
+    }
 }

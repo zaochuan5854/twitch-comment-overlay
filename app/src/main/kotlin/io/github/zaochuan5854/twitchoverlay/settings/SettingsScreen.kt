@@ -1,7 +1,12 @@
 package io.github.zaochuan5854.twitchoverlay.settings
 
+import android.content.Context
+import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.Display
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +33,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,7 +61,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.zaochuan5854.twitchoverlay.overlay.FrameRateOptions
 import io.github.zaochuan5854.twitchoverlay.overlay.OverlaySettings
+import io.github.zaochuan5854.twitchoverlay.overlay.OverlaySettingsResolver
+import io.github.zaochuan5854.twitchoverlay.overlay.PowerPreset
+import io.github.zaochuan5854.twitchoverlay.overlay.hardwareRefreshRateHz
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -65,6 +75,13 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val hardwareHz = rememberHardwareRefreshRateHz().let { hz -> if (hz > 0f) hz else 60f }
+    val effective = remember(settings, hardwareHz) {
+        OverlaySettingsResolver.resolve(settings, hardwareHz)
+    }
+    val frameRateOptions = remember(hardwareHz) {
+        FrameRateOptions.optionsFor(hardwareHz)
+    }
 
     Column(
         modifier = modifier
@@ -73,6 +90,16 @@ fun SettingsScreen(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
+        SettingChoices(
+            title = "電力プリセット",
+            description = "フレームレート・最大同時表示数・エモート・ADPF・低解像度をまとめて切り替える",
+            choices = PowerPreset.entries,
+            selected = settings.preset,
+            label = { preset -> preset.label() },
+            perRow = 2,
+            onSelect = { preset -> viewModel.selectPreset(preset) },
+        )
+
         SettingSlider(
             title = "流れる時間",
             description = "コメントが画面を横切る秒数",
@@ -88,12 +115,18 @@ fun SettingsScreen(
         )
 
         SettingChoices(
-            title = "fps",
-            description = "描画の上限フレームレート",
-            choices = OverlaySettings.FPS_CHOICES,
-            selected = settings.fps,
-            label = { choice -> choice.toString() },
-            onSelect = { choice -> viewModel.update { it.copy(fps = choice) } },
+            title = "フレームレート",
+            description = "この端末の選択肢: " +
+                frameRateOptions.joinToString(" / ") { FrameRateOptions.formatFps(it.fps) } +
+                " fps（画面のリフレッシュレートの整数分の 1）",
+            choices = frameRateOptions,
+            selected = frameRateOptions.firstOrNull { it.divisor == effective.frameRateDivisor },
+            label = { option -> FrameRateOptions.formatFps(option.fps) },
+            onSelect = { option ->
+                if (option.divisor != effective.frameRateDivisor) {
+                    viewModel.editPower(hardwareHz) { it.copy(frameRateDivisor = option.divisor) }
+                }
+            },
         )
 
         SettingSlider(
@@ -126,23 +159,26 @@ fun SettingsScreen(
         SettingSlider(
             title = "最大同時表示数",
             description = "画面に同時に表示するコメントの上限",
-            value = settings.maxComments.toFloat(),
+            value = effective.maxComments.toFloat(),
             valueText = { value -> "${value.roundToInt()} 件" },
             range = OverlaySettings.MAX_COMMENTS_RANGE.first.toFloat()..
                 OverlaySettings.MAX_COMMENTS_RANGE.last.toFloat(),
             steps = OverlaySettings.MAX_COMMENTS_RANGE.last -
                 OverlaySettings.MAX_COMMENTS_RANGE.first - 1,
             onCommit = { value ->
-                viewModel.update { it.copy(maxComments = value.roundToInt()) }
+                val maxComments = value.roundToInt()
+                if (maxComments != effective.maxComments) {
+                    viewModel.editPower(hardwareHz) { it.copy(maxComments = maxComments) }
+                }
             },
         )
 
         SettingSwitch(
             title = "エモート表示",
             description = "コメント内のエモート画像を表示する",
-            checked = settings.showEmotes,
+            checked = effective.showEmotes,
             onCheckedChange = { checked ->
-                viewModel.update { it.copy(showEmotes = checked) }
+                viewModel.editPower(hardwareHz) { it.copy(showEmotes = checked) }
             },
         )
 
@@ -180,20 +216,22 @@ fun SettingsScreen(
         SettingSwitch(
             title = "CPU の省電力ヒント (ADPF)",
             description = "描画スレッドの情報を OS に伝えて消費電力を抑える (Android 12 以降)",
-            checked = settings.adpfEnabled,
+            checked = effective.adpfEnabled,
             onCheckedChange = { checked ->
-                viewModel.update { it.copy(adpfEnabled = checked) }
+                viewModel.editPower(hardwareHz) { it.copy(adpfEnabled = checked) }
             },
         )
 
-        SettingSwitch(
-            title = "低解像度描画",
-            description = "省電力、文字が少しぼやけます。GL 版のみ",
-            checked = settings.lowResolution,
-            onCheckedChange = { checked ->
-                viewModel.update { it.copy(lowResolution = checked) }
-            },
-        )
+        if (settings.preset == PowerPreset.CUSTOM) {
+            SettingSwitch(
+                title = "低解像度描画",
+                description = "省電力、文字が少しぼやけます。GL 版のみ",
+                checked = effective.lowResolution,
+                onCheckedChange = { checked ->
+                    viewModel.editPower(hardwareHz) { it.copy(lowResolution = checked) }
+                },
+            )
+        }
 
         Text(
             text = "設定の変更は、変更後に到着したコメントから反映されます。",
@@ -272,6 +310,44 @@ private fun CommentPreview(settings: OverlaySettings) {
             }
         }
     }
+}
+
+private fun PowerPreset.label(): String = when (this) {
+    PowerPreset.PERFORMANCE -> "パフォーマンス"
+    PowerPreset.BALANCE -> "バランス"
+    PowerPreset.BATTERY -> "バッテリー"
+    PowerPreset.CUSTOM -> "カスタム"
+}
+
+@Composable
+private fun rememberHardwareRefreshRateHz(): Float {
+    val context = LocalContext.current
+    var hardwareHz by remember(context) { mutableStateOf(readHardwareRefreshRateHz(context)) }
+    DisposableEffect(context) {
+        val displayManager = context.getSystemService(DisplayManager::class.java)
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == Display.DEFAULT_DISPLAY) {
+                    hardwareHz = readHardwareRefreshRateHz(context)
+                }
+            }
+        }
+        displayManager?.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        hardwareHz = readHardwareRefreshRateHz(context)
+        onDispose {
+            displayManager?.unregisterDisplayListener(listener)
+        }
+    }
+    return hardwareHz
+}
+
+private fun readHardwareRefreshRateHz(context: Context): Float {
+    val displayManager = context.getSystemService(DisplayManager::class.java)
+    val display = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+    if (display != null) return display.hardwareRefreshRateHz()
+    return context.display.hardwareRefreshRateHz()
 }
 
 @Composable
@@ -508,9 +584,10 @@ private fun <T> SettingChoices(
     title: String,
     description: String,
     choices: List<T>,
-    selected: T,
+    selected: T?,
     label: (T) -> String,
     onSelect: (T) -> Unit,
+    perRow: Int = Int.MAX_VALUE,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
@@ -523,17 +600,25 @@ private fun <T> SettingChoices(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            choices.forEach { choice ->
-                FilterChip(
-                    selected = choice == selected,
-                    onClick = { onSelect(choice) },
-                    label = { Text(label(choice)) },
-                    modifier = Modifier.weight(1f),
-                )
+        val rows = if (perRow >= choices.size) {
+            listOf(choices)
+        } else {
+            choices.chunked(perRow)
+        }
+        rows.forEachIndexed { rowIndex, rowChoices ->
+            if (rowIndex > 0) Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                rowChoices.forEach { choice ->
+                    FilterChip(
+                        selected = choice == selected,
+                        onClick = { onSelect(choice) },
+                        label = { Text(label(choice)) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
     }
