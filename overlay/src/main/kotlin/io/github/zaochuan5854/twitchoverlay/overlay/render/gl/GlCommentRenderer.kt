@@ -5,7 +5,6 @@ import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.opengl.EGL14
 import android.opengl.EGLConfig
@@ -14,12 +13,13 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES30
 import android.opengl.GLUtils
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.View
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentMotion
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentRenderer
 import io.github.zaochuan5854.twitchoverlay.overlay.render.EmotePlacement
@@ -32,7 +32,11 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.max
 
 /**
- * OpenGL ES 3 + SurfaceView による [CommentRenderer] の実装。docs/DESIGN.md 7 章「描画方式」の A。
+ * OpenGL ES 3 による [CommentRenderer] の実装。docs/DESIGN.md 7 章「描画方式」の A。
+ *
+ * 描画先はオーバーレイウィンドウ自身の Surface ([SurfaceHolder.Callback2] を
+ * `Window.takeSurface` に渡して受け取る)。SurfaceView はウィンドウと別の入力ウィンドウを
+ * 作り、不透明度が合成されてタッチが遮られるため使わない。
  *
  * 描画はインスタンス描画でバッチ化する:
  * - 文字ビットマップはコメントアトラス (棚詰めページ) に置き、周囲に透明な余白を取る。
@@ -155,7 +159,7 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         class Remove(val slot: Int) : PendingOp
     }
 
-    private val surfaceCallback = object : SurfaceHolder.Callback {
+    internal val surfaceCallback: SurfaceHolder.Callback2 = object : SurfaceHolder.Callback2 {
         override fun surfaceCreated(holder: SurfaceHolder) {
             val surface = holder.surface
             val frame = holder.surfaceFrame
@@ -179,6 +183,12 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
                 pendingHeight = height
                 surfaceGeneration++
             }
+        }
+
+        override fun surfaceRedrawNeeded(holder: SurfaceHolder) = Unit
+
+        override fun surfaceRedrawNeededAsync(holder: SurfaceHolder, finishDrawing: Runnable) {
+            finishDrawing.run()
         }
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -247,11 +257,8 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         }
     }
 
-    override val view: SurfaceView = SurfaceView(appContext).apply {
-        setZOrderOnTop(true)
-        holder.setFormat(PixelFormat.TRANSLUCENT)
-        holder.addCallback(surfaceCallback)
-    }
+    /** ウィンドウのコンテンツとして置く透明な View (レイアウトサイズをエンジンに伝えるだけ)。 */
+    override val view: View = View(appContext)
 
     override fun addComment(slot: Int, comment: RasterizedComment, motion: CommentMotion) {
         if (isReleased()) {
@@ -369,12 +376,6 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
             pendingWidth = 0
             pendingHeight = 0
         }
-        try {
-            view.holder.removeCallback(surfaceCallback)
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "Failed to remove surface callback", e)
-        }
-
         dropPendingOps()
 
         if (contextCurrent && glResourcesCreated) {
@@ -1392,6 +1393,7 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
     }
 
     private fun applyFrameRate(surface: Surface, fps: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         surface.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
     }
 
