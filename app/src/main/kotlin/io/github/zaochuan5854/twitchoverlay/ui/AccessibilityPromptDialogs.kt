@@ -18,6 +18,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
 import io.github.zaochuan5854.twitchoverlay.onboarding.AccessibilityPromptPolicy
 import io.github.zaochuan5854.twitchoverlay.onboarding.installSourcePackageName
@@ -35,6 +36,7 @@ fun AccessibilityExplanationFlow(
     onOpenAccessibilitySettings: () -> Unit,
 ) {
     val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     val needsRestrictedGuide = remember(context) {
         AccessibilityPromptPolicy.needsRestrictedSettingsGuide(
             sdkInt = Build.VERSION.SDK_INT,
@@ -48,28 +50,15 @@ fun AccessibilityExplanationFlow(
             onDismissRequest = { showRestrictedGuide = false },
             title = { Text("制限付き設定の許可が必要です") },
             text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                ) {
+                Column {
                     Text(
-                        "このアプリはストア以外からインストールされています。Android 13 以降では、" +
-                            "このアプリのアクセシビリティを ON にする前に、次の手順で許可が必要です。",
+                        "ストア以外からインストールしたアプリは、Android 13 以降、" +
+                            "アクセシビリティを ON にする前に「制限付き設定」の許可が必要です。",
                         style = MaterialTheme.typography.bodyMedium,
                     )
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        "1. 設定 → アプリ → このアプリ",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        "2. 右上のメニュー（⋮）→「制限付き設定を許可」",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        "そのあと、設定 → アクセシビリティ → このアプリ → ON にしてください。",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+                    TextButton(onClick = { uriHandler.openUri(RESTRICTED_SETTINGS_HELP_URL) }) {
+                        Text("許可の方法を見る (Google のヘルプ)")
+                    }
                 }
             },
             confirmButton = {
@@ -148,3 +137,6 @@ fun AccessibilityExplanationFlow(
         )
     }
 }
+
+/** 制限付き設定の説明と許可の方法 (Google 公式ヘルプ)。 */
+private const val RESTRICTED_SETTINGS_HELP_URL = "https://support.google.com/android/answer/12623953?hl=ja"
