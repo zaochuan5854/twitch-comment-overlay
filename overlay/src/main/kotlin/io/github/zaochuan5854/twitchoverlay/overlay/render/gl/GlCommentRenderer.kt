@@ -110,7 +110,7 @@ class GlCommentRenderer(context: Context) : CommentRenderer, PresentationTimeRen
     private var viewportUniformWidth: Int = -1
     private var viewportUniformHeight: Int = -1
 
-    private var requestedFps: Int? = null
+    private var requestedFps: Float? = null
 
     private var maxTextureSize: Int = 2048
     private var pageSize: Int = 2048
@@ -432,7 +432,7 @@ class GlCommentRenderer(context: Context) : CommentRenderer, PresentationTimeRen
         }
     }
 
-    override fun setFrameRate(fps: Int) {
+    override fun setFrameRate(fps: Float) {
         if (isReleased()) return
         prepare()
         requestedFps = fps
@@ -1535,8 +1535,8 @@ class GlCommentRenderer(context: Context) : CommentRenderer, PresentationTimeRen
         }
     }
 
-    private fun applyFrameRate(surface: Surface, fps: Int) {
-        surface.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+    private fun applyFrameRate(surface: Surface, fps: Float) {
+        surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
     }
 
     private fun checkGlError(operation: String) {

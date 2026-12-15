@@ -8,7 +8,7 @@ import android.util.Log
 /**
  * Android の ADPF (`PerformanceHintManager`) のヒントセッションを管理する。
  *
- * 描画スレッドの tid と目標時間 (1/fps) を OS に伝え、毎フレームの実時間を報告する。
+ * 描画スレッドの tid と目標時間 (1 フレームの表示間隔) を OS に伝え、毎フレームの実時間を報告する。
  * API 31 未満や、セッションを作れなかった端末では何もしない。
  * すべてのメソッドはエンジンスレッドから呼ばれる。
  */
@@ -25,12 +25,19 @@ internal class AdpfController(context: Context) {
     private var enabled: Boolean = false
     private var threadId: Int = 0
     private var targetNanos: Long = 0L
+    private var preferPowerEfficiency: Boolean = true
 
     /**
-     * 有効・無効と目標時間を反映する。無効になったら閉じ、有効に戻ったら作り直す。
+     * 有効・無効と目標時間、省電力優先フラグを反映する。無効になったら閉じ、有効に戻ったら作り直す。
+     * 省電力優先フラグは API 35 以降の `setPreferPowerEfficiency` に渡す。
      * 作成に失敗したら何もしない (次回設定変更まで再試行しない)。
      */
-    fun setEnabled(enabled: Boolean, threadId: Int, targetNanos: Long) {
+    fun setEnabled(
+        enabled: Boolean,
+        threadId: Int,
+        targetNanos: Long,
+        preferPowerEfficiency: Boolean,
+    ) {
         this.enabled = enabled
         this.threadId = threadId
         this.targetNanos = targetNanos
@@ -40,14 +47,17 @@ internal class AdpfController(context: Context) {
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         val existing = handle
-        if (existing != null) {
+        val preferChanged = this.preferPowerEfficiency != preferPowerEfficiency
+        this.preferPowerEfficiency = preferPowerEfficiency
+        if (existing != null && !preferChanged) {
             existing.updateTarget(targetNanos)
             return
         }
-        handle = createHandle(threadId, targetNanos)
+        if (existing != null) close()
+        handle = createHandle(threadId, targetNanos, preferPowerEfficiency)
     }
 
-    /** fps の変更に合わせて目標時間を更新する。 */
+    /** 目標時間の変更に合わせて更新する。 */
     fun updateTarget(targetNanos: Long) {
         this.targetNanos = targetNanos
         if (!enabled) return
@@ -71,17 +81,25 @@ internal class AdpfController(context: Context) {
         }
     }
 
-    private fun createHandle(threadId: Int, targetNanos: Long): Handle? {
+    private fun createHandle(
+        threadId: Int,
+        targetNanos: Long,
+        preferPowerEfficiency: Boolean,
+    ): Handle? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
         return try {
-            createHandleOnApi31(threadId, targetNanos)
+            createHandleOnApi31(threadId, targetNanos, preferPowerEfficiency)
         } catch (e: RuntimeException) {
             Log.w(TAG, "Failed to create ADPF session", e)
             null
         }
     }
 
-    private fun createHandleOnApi31(threadId: Int, targetNanos: Long): Handle? {
+    private fun createHandleOnApi31(
+        threadId: Int,
+        targetNanos: Long,
+        preferPowerEfficiency: Boolean,
+    ): Handle? {
         val manager = appContext.getSystemService(PerformanceHintManager::class.java)
         if (manager == null) {
             Log.w(TAG, "ADPF unavailable: PerformanceHintManager service not found")
@@ -94,12 +112,16 @@ internal class AdpfController(context: Context) {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             try {
-                session.setPreferPowerEfficiency(true)
+                session.setPreferPowerEfficiency(preferPowerEfficiency)
             } catch (e: RuntimeException) {
                 Log.w(TAG, "setPreferPowerEfficiency failed", e)
             }
         }
-        Log.i(TAG, "ADPF hint session created: tid=$threadId target=${targetNanos}ns")
+        Log.i(
+            TAG,
+            "ADPF hint session created: tid=$threadId target=${targetNanos}ns " +
+                "preferPowerEfficiency=$preferPowerEfficiency",
+        )
         return object : Handle {
             override fun report(actualNanos: Long) {
                 try {

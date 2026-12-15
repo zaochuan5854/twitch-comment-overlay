@@ -12,7 +12,11 @@ import android.view.Display
 import android.view.View
 import io.github.zaochuan5854.twitchoverlay.danmaku.DanmakuField
 import io.github.zaochuan5854.twitchoverlay.danmaku.FieldConfig
+import io.github.zaochuan5854.twitchoverlay.overlay.EffectiveOverlaySettings
+import io.github.zaochuan5854.twitchoverlay.overlay.FrameRateOptions
 import io.github.zaochuan5854.twitchoverlay.overlay.OverlaySettings
+import io.github.zaochuan5854.twitchoverlay.overlay.OverlaySettingsResolver
+import io.github.zaochuan5854.twitchoverlay.overlay.hardwareRefreshRateHz
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentMotion
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentRasterizer
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentRenderer
@@ -65,6 +69,9 @@ class CommentOverlayEngine(
     @Volatile private var released = false
     @Volatile private var renderingEnabled = true
     @Volatile private var currentSettings: OverlaySettings = OverlaySettings().coerced()
+    @Volatile private var hardwareRefreshRateHz: Float = 0f
+    @Volatile private var effective: EffectiveOverlaySettings =
+        OverlaySettingsResolver.resolve(currentSettings, hardwareRefreshRateHz)
 
     /** アクティブなコメント数。ワーカーがビットマップ化前に読む。 */
     @Volatile private var activeCount = 0
@@ -99,12 +106,11 @@ class CommentOverlayEngine(
     private var fieldWidthPx = 0
     private var fieldHeightPx = 0
     private var appliedDurationSec = currentSettings.durationSec
-    private var appliedFps = currentSettings.fps
+    private var appliedEffective: EffectiveOverlaySettings? = null
+    private var appliedTargetIntervalNanos = 0L
     private var appliedVsyncPeriodNanos = 0L
     private var nominalVsyncPeriodNanos = 0L
     private var measuredVsyncPeriodNanos = 0L
-    private var appliedLowResolution = false
-    private var appliedAdpfEnabled = false
     private var engineThreadId = 0
     private var frameLoopRunning = false
     private var lastDrawnFrameTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS
@@ -160,6 +166,12 @@ class CommentOverlayEngine(
 
     init {
         field.onEvicted = { slot -> onSlotEvicted(slot) }
+        val initialDisplay = displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: view.display
+        hardwareRefreshRateHz = initialDisplay?.hardwareRefreshRateHz() ?: 0f
+        effective = OverlaySettingsResolver.resolve(currentSettings, hardwareRefreshRateHz)
+        val initialVsyncPeriodNanos =
+            EngineMath.vsyncPeriodNanos(initialDisplay?.mode?.refreshRate ?: 0f)
+
         engineHandler.post { initializeOnEngine() }
 
         val initialWidth = view.width
@@ -172,7 +184,7 @@ class CommentOverlayEngine(
         view.addOnLayoutChangeListener(layoutChangeListener)
 
         displayManager?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
-        updateRefreshRate()
+        postOnEngine { onDisplayInfoChanged(initialVsyncPeriodNanos) }
     }
 
     /**
@@ -209,7 +221,12 @@ class CommentOverlayEngine(
     fun updateSettings(settings: OverlaySettings) {
         if (released) return
         currentSettings = settings.coerced()
+        publishEffective()
         postOnEngine { applySettingsOnEngine() }
+    }
+
+    private fun publishEffective() {
+        effective = OverlaySettingsResolver.resolve(currentSettings, hardwareRefreshRateHz)
     }
 
     /**
@@ -269,28 +286,38 @@ class CommentOverlayEngine(
     }
 
     /**
-     * 表示中ディスプレイのリフレッシュレートをメインスレッドで読み、エンジンスレッドへ渡す。
-     * 画面のモードは変えない (読むだけ)。取れないときは 0 (不明) を渡し、ペーシングしない。
+     * 表示中ディスプレイのハードウェアリフレッシュレートと現在の vsync 周期をメインスレッドで読み、
+     * プリセットを再解決してエンジンスレッドへ渡す。画面のモードは変えない (読むだけ)。
+     * ハードウェアリフレッシュレートは同じ物理サイズのサポートモードの最大値を使う
+     * (アプリが 60fps を要求すると現在のモードが 60Hz に落ちるため)。
      */
     private fun updateRefreshRate() {
         val display = displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: view.display
+        hardwareRefreshRateHz = display?.hardwareRefreshRateHz() ?: 0f
+        publishEffective()
         val refreshRateHz = display?.mode?.refreshRate ?: 0f
         val periodNanos = EngineMath.vsyncPeriodNanos(refreshRateHz)
-        postOnEngine { onVsyncPeriodChanged(periodNanos) }
+        postOnEngine { onDisplayInfoChanged(periodNanos) }
+    }
+
+    private fun onDisplayInfoChanged(periodNanos: Long) {
+        onVsyncPeriodChanged(periodNanos)
+        applyEffectiveOnEngine()
     }
 
     // --- ワーカースレッド ---
 
     private suspend fun processMessage(message: ChatMessage, generation: Long) {
         val settings = currentSettings
+        val resolved = effective
         if (!renderingEnabled || released || generation != activeGeneration.get()) return
-        if (activeCount >= settings.maxComments) return
+        if (activeCount >= resolved.maxComments) return
 
         val style = CommentStyle(
             textSizePx = EngineMath.spToPx(settings.textSizeSp, density),
             textColorArgb = settings.textColorArgb,
             outlineColorArgb = settings.outlineColorArgb,
-            showEmotes = settings.showEmotes,
+            showEmotes = resolved.showEmotes,
         )
         val comment: RasterizedComment = try {
             rasterizeMutex.withLock { rasterizer.rasterize(message, style) } ?: return
@@ -330,18 +357,7 @@ class CommentOverlayEngine(
         engineThreadId = Process.myTid()
         val settings = currentSettings
         appliedDurationSec = settings.durationSec
-        appliedFps = settings.fps
-        renderer.setFrameRate(appliedFps)
-        appliedLowResolution = settings.lowResolution
-        (renderer as? LowResolutionRenderer)?.setLowResolution(appliedLowResolution)
-        appliedAdpfEnabled = settings.adpfEnabled
-        if (appliedAdpfEnabled) {
-            adpfController.setEnabled(
-                enabled = true,
-                threadId = engineThreadId,
-                targetNanos = EngineMath.targetIntervalNanos(appliedFps),
-            )
-        }
+        applyEffectiveOnEngine()
     }
 
     private fun applySettingsOnEngine() {
@@ -358,24 +374,69 @@ class CommentOverlayEngine(
                 )
             }
         }
-        if (settings.fps != appliedFps) {
-            appliedFps = settings.fps
-            renderer.setFrameRate(settings.fps)
-            if (appliedAdpfEnabled) {
-                adpfController.updateTarget(EngineMath.targetIntervalNanos(settings.fps))
-            }
+        applyEffectiveOnEngine()
+    }
+
+    private fun applyEffectiveOnEngine() {
+        val next = effective
+        val previous = appliedEffective
+        appliedEffective = next
+
+        if (previous == null ||
+            next.frameRateDivisor != previous.frameRateDivisor ||
+            next.fps != previous.fps
+        ) {
+            renderer.setFrameRate(next.fps)
         }
-        if (settings.lowResolution != appliedLowResolution) {
-            appliedLowResolution = settings.lowResolution
-            (renderer as? LowResolutionRenderer)?.setLowResolution(settings.lowResolution)
+        if (previous == null || next.lowResolution != previous.lowResolution) {
+            (renderer as? LowResolutionRenderer)?.setLowResolution(next.lowResolution)
         }
-        if (settings.adpfEnabled != appliedAdpfEnabled) {
-            appliedAdpfEnabled = settings.adpfEnabled
+
+        val target = resolvedTargetIntervalNanos(next)
+        val adpfChanged = previous == null ||
+            next.adpfEnabled != previous.adpfEnabled ||
+            next.preferPowerEfficiency != previous.preferPowerEfficiency ||
+            appliedTargetIntervalNanos != target
+        if (adpfChanged) {
+            appliedTargetIntervalNanos = target
             adpfController.setEnabled(
-                enabled = settings.adpfEnabled,
+                enabled = next.adpfEnabled,
                 threadId = engineThreadId,
-                targetNanos = EngineMath.targetIntervalNanos(appliedFps),
+                targetNanos = target,
+                preferPowerEfficiency = next.preferPowerEfficiency,
             )
+        }
+        if (previous != next) {
+            Log.i(
+                TAG,
+                "Effective settings: preset=${currentSettings.preset} " +
+                    "hardwareHz=${FrameRateOptions.formatFps(hardwareRefreshRateHz)} " +
+                    "divisor=${next.frameRateDivisor} fps=${FrameRateOptions.formatFps(next.fps)} " +
+                    "maxComments=${next.maxComments} emotes=${next.showEmotes} " +
+                    "adpf=${next.adpfEnabled} preferEfficiency=${next.preferPowerEfficiency} " +
+                    "lowRes=${next.lowResolution} targetNanos=$target",
+            )
+        }
+    }
+
+    private fun resolvedTargetIntervalNanos(resolved: EffectiveOverlaySettings): Long {
+        val periodNanos = appliedVsyncPeriodNanos
+        if (periodNanos > 0L) {
+            return EngineMath.targetIntervalNanos(resolved.frameRateDivisor, periodNanos)
+        }
+        return EngineMath.targetIntervalNanos(resolved.fps)
+    }
+
+    private fun resolvedTargetIntervalNanos(): Long =
+        resolvedTargetIntervalNanos(appliedEffective ?: effective)
+
+    private fun updateAdpfTargetIfNeeded() {
+        val resolved = appliedEffective ?: return
+        val target = resolvedTargetIntervalNanos(resolved)
+        if (target == appliedTargetIntervalNanos) return
+        appliedTargetIntervalNanos = target
+        if (resolved.adpfEnabled) {
+            adpfController.updateTarget(target)
         }
     }
 
@@ -416,6 +477,7 @@ class CommentOverlayEngine(
         }
         measuredVsyncPeriodNanos = periodNanos
         appliedVsyncPeriodNanos = periodNanos
+        updateAdpfTargetIfNeeded()
     }
 
     private fun onViewSizeChanged(width: Int, height: Int) {
@@ -489,7 +551,7 @@ class CommentOverlayEngine(
         val nowSec = EngineMath.nanosToSeconds(System.nanoTime())
         field.evictExpired(nowSec)
         activeCount = field.activeCount
-        if (activeCount >= currentSettings.maxComments) {
+        if (activeCount >= effective.maxComments) {
             recycleTextBitmap(comment)
             return
         }
@@ -699,7 +761,7 @@ class CommentOverlayEngine(
         presentationDueNanos = EngineMath.nextPresentationDue(
             dueNanos = dueForThisFrame,
             presentedNanos = targetNanos,
-            targetIntervalNanos = EngineMath.targetIntervalNanos(appliedFps),
+            targetIntervalNanos = resolvedTargetIntervalNanos(),
         )
         if (field.activeCount == 0) {
             // 最後のフレームを描いたら、次を登録せずループを止める。
@@ -734,14 +796,14 @@ class CommentOverlayEngine(
 
     /**
      * 次のフレームコールバックを登録する。
-     * 設定 fps が画面のリフレッシュレートより低ければ、次に描く vsync の手前まで遅らせる
-     * (vsync 周期が不明、または fps ≥ リフレッシュレートなら今までどおり毎 vsync)。
+     * 設定の目標間隔 (divisor × vsync 周期) が画面のリフレッシュレートより長ければ、
+     * 次に描く vsync の手前まで遅らせる (vsync 周期が不明、または毎 vsync 描くならそのまま)。
      */
-    private fun postNextFrame(choreographer: Choreographer, fps: Int) {
+    private fun postNextFrame(choreographer: Choreographer) {
         val delayMillis = EngineMath.framePacingDelayMillis(
             lastDrawnFrameTimeNanos = lastDrawnFrameTimeNanos,
             nowNanos = System.nanoTime(),
-            fps = fps,
+            targetIntervalNanos = resolvedTargetIntervalNanos(),
             vsyncPeriodNanos = appliedVsyncPeriodNanos,
         )
         if (delayMillis > 0) {
@@ -761,11 +823,15 @@ class CommentOverlayEngine(
             return
         }
 
-        val settings = currentSettings
-        if (!EngineMath.shouldDrawFrame(lastDrawnFrameTimeNanos, frameTimeNanos, settings.fps)) {
+        if (!EngineMath.shouldDrawFrame(
+                lastDrawnFrameTimeNanos,
+                frameTimeNanos,
+                resolvedTargetIntervalNanos(),
+            )
+        ) {
             // 早く起きすぎた (遅延登録が狙った vsync より前に来た) ときの安全策。
             // 描かずに、最後に描いたフレームを基準に置き直す。
-            postNextFrame(choreographer, settings.fps)
+            postNextFrame(choreographer)
             return
         }
 
@@ -783,7 +849,7 @@ class CommentOverlayEngine(
             return
         }
         if (renderingEnabled && !released) {
-            postNextFrame(choreographer, settings.fps)
+            postNextFrame(choreographer)
         } else {
             frameLoopRunning = false
             lastDrawnFrameTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS

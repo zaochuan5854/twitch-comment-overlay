@@ -43,9 +43,26 @@ object EngineMath {
         frameTimeNanos: Long,
         fps: Int,
         marginNanos: Long = DEFAULT_FRAME_MARGIN_NANOS,
+    ): Boolean = shouldDrawFrame(
+        lastDrawnFrameTimeNanos = lastDrawnFrameTimeNanos,
+        frameTimeNanos = frameTimeNanos,
+        targetIntervalNanos = targetIntervalNanos(fps),
+        marginNanos = marginNanos,
+    )
+
+    /**
+     * [shouldDrawFrame] の目標間隔 (ナノ秒) を直接渡す版。
+     * プリセットの frame-rate divisor d では d × 実測 vsync 周期を渡す。
+     */
+    fun shouldDrawFrame(
+        lastDrawnFrameTimeNanos: Long,
+        frameTimeNanos: Long,
+        targetIntervalNanos: Long,
+        marginNanos: Long = DEFAULT_FRAME_MARGIN_NANOS,
     ): Boolean {
         if (lastDrawnFrameTimeNanos == NO_PREVIOUS_FRAME_NANOS) return true
-        return frameTimeNanos - lastDrawnFrameTimeNanos >= frameIntervalNanos(fps, marginNanos)
+        val interval = (targetIntervalNanos - marginNanos).coerceAtLeast(0L)
+        return frameTimeNanos - lastDrawnFrameTimeNanos >= interval
     }
 
     /**
@@ -63,6 +80,22 @@ object EngineMath {
     fun targetIntervalNanos(fps: Int): Long {
         require(fps > 0) { "fps must be positive: $fps" }
         return NANOS_PER_SECOND / fps
+    }
+
+    /** 非整数 fps も含めた目標間隔 (`1e9 / fps`、ナノ秒)。 */
+    fun targetIntervalNanos(fps: Float): Long {
+        require(fps > 0f && fps.isFinite()) { "fps must be positive and finite: $fps" }
+        return (NANOS_PER_SECOND / fps.toDouble()).toLong()
+    }
+
+    /**
+     * 画面のリフレッシュレートを整数 [divisor] で割った fps の目標間隔。
+     * 実測 vsync 周期の整数倍なので、端数を持ち越さずフレーム間隔が揃う。
+     */
+    fun targetIntervalNanos(divisor: Int, vsyncPeriodNanos: Long): Long {
+        require(divisor > 0) { "divisor must be positive: $divisor" }
+        require(vsyncPeriodNanos > 0L) { "vsyncPeriodNanos must be positive: $vsyncPeriodNanos" }
+        return vsyncPeriodNanos * divisor.toLong()
     }
 
     /**
@@ -92,11 +125,24 @@ object EngineMath {
         nowNanos: Long,
         fps: Int,
         vsyncPeriodNanos: Long,
+    ): Int = framePacingDelayMillis(
+        lastDrawnFrameTimeNanos = lastDrawnFrameTimeNanos,
+        nowNanos = nowNanos,
+        targetIntervalNanos = targetIntervalNanos(fps),
+        vsyncPeriodNanos = vsyncPeriodNanos,
+    )
+
+    /** [framePacingDelayMillis] の目標間隔 (ナノ秒) を直接渡す版。 */
+    fun framePacingDelayMillis(
+        lastDrawnFrameTimeNanos: Long,
+        nowNanos: Long,
+        targetIntervalNanos: Long,
+        vsyncPeriodNanos: Long,
     ): Int {
         if (lastDrawnFrameTimeNanos == NO_PREVIOUS_FRAME_NANOS) return 0
-        if (!canPaceFrames(fps, vsyncPeriodNanos)) return 0
+        if (vsyncPeriodNanos <= 0L || targetIntervalNanos <= vsyncPeriodNanos) return 0
         val wakeAtNanos =
-            lastDrawnFrameTimeNanos + targetIntervalNanos(fps) - vsyncPeriodNanos / 2
+            lastDrawnFrameTimeNanos + targetIntervalNanos - vsyncPeriodNanos / 2
         val delayNanos = wakeAtNanos - nowNanos
         if (delayNanos <= 0L) return 0
         return (delayNanos / NANOS_PER_MILLI).toInt()
