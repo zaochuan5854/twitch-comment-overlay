@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.text.InputType
+import android.util.Log
 import android.view.WindowInsets
 import android.widget.Button
 import android.widget.EditText
@@ -12,6 +13,11 @@ import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.Toast
 import io.github.zaochuan5854.twitchoverlay.overlay.render.RendererKind
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * オーバーレイの動作確認・消費電力計測用の画面 (デバッグビルドのみ)。
@@ -21,28 +27,36 @@ import io.github.zaochuan5854.twitchoverlay.overlay.render.RendererKind
  * # 擬似コメント 10 件/秒を GL で流す
  * adb shell am start -n io.github.zaochuan5854.twitchoverlay/io.github.zaochuan5854.twitchoverlay.overlay.OverlayDebugActivity \
  *     --es cmd start --es channel synthetic --es renderer gl --ef rate 10
+ * # 描画 fps を指定して流す (30/60/90/120。設定に保存してから開始する)
+ * adb shell am start -n ... --es cmd start --es channel synthetic --es renderer gl --ef rate 10 --ei fps 60
  * # 実際のチャットを Canvas で流す
  * adb shell am start -n ... --es cmd start --es channel <login> --es renderer canvas
+ * # 描画 fps の設定だけを保存する (オーバーレイは開始しない。計測後に元に戻す用)
+ * adb shell am start -n ... --es cmd fps --ei fps 60
  * # 停止
  * adb shell am start -n ... --es cmd stop
  * ```
  */
 class OverlayDebugActivity : Activity() {
+    private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (handleCommand(intent)) {
-            finish()
-            return
-        }
+        if (handleCommand(intent)) return
         buildUi()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (handleCommand(intent)) finish()
+        handleCommand(intent)
     }
 
-    /** extras の `cmd` があれば実行して true。 */
+    override fun onDestroy() {
+        activityScope.cancel()
+        super.onDestroy()
+    }
+
+    /** extras の `cmd` があれば実行して true。画面は処理が終わったら閉じる。 */
     private fun handleCommand(intent: Intent?): Boolean {
         val cmd = intent?.getStringExtra(EXTRA_CMD) ?: return false
         when (cmd) {
@@ -50,11 +64,46 @@ class OverlayDebugActivity : Activity() {
                 val channel = intent.getStringExtra(EXTRA_CHANNEL_NAME) ?: "synthetic"
                 val renderer = parseRenderer(intent.getStringExtra(EXTRA_RENDERER_NAME))
                 val rate = intent.getFloatExtra(EXTRA_RATE, 0f).toDouble()
-                OverlayController.start(this, channel, renderer, rate)
+                val fps = intent.getIntExtra(EXTRA_FPS, 0)
+                if (fps > 0) {
+                    // 設定の保存が終わってから開始する (サービスが古い fps で読み始めないように)。
+                    saveFpsThen(fps) {
+                        OverlayController.start(this, channel, renderer, rate)
+                        finish()
+                    }
+                } else {
+                    OverlayController.start(this, channel, renderer, rate)
+                    finish()
+                }
             }
-            "stop" -> OverlayController.stop(this)
+            "fps" -> {
+                val fps = intent.getIntExtra(EXTRA_FPS, 0)
+                if (fps > 0) {
+                    saveFpsThen(fps) { finish() }
+                } else {
+                    finish()
+                }
+            }
+            "stop" -> {
+                OverlayController.stop(this)
+                finish()
+            }
+            else -> finish()
         }
         return true
+    }
+
+    /** 設定 fps を [fps] に保存してから [action] を実行する。保存に失敗しても [action] は実行する。 */
+    private fun saveFpsThen(fps: Int, action: () -> Unit) {
+        val store = OverlaySettingsStore(this)
+        activityScope.launch {
+            try {
+                store.update { it.copy(fps = fps) }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to save fps=$fps", e)
+            }
+            action()
+        }
     }
 
     private fun buildUi() {
@@ -129,9 +178,11 @@ class OverlayDebugActivity : Activity() {
         RendererKind.entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: RendererKind.GL
 
     private companion object {
+        const val TAG = "OverlayDebugActivity"
         const val EXTRA_CMD = "cmd"
         const val EXTRA_CHANNEL_NAME = "channel"
         const val EXTRA_RENDERER_NAME = "renderer"
         const val EXTRA_RATE = "rate"
+        const val EXTRA_FPS = "fps"
     }
 }

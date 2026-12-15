@@ -9,6 +9,10 @@
 #   環境変数 POWER_SERIAL でも指定可。未指定なら `adb devices` から XIG05 を選び、
 #   ワイヤレス (adb-24d12b4c-...) を USB (24d12b4c) より優先する。
 #
+# 環境変数:
+#   POWER_FPS=<30|60|90|120>  オーバーレイの描画 fps を指定する (省略時は指定しない = 端末の保存値)。
+#                             指定した場合は開始時に `--ei fps` を渡し、終了時に fps を 60 に戻す。
+#
 # 出力:
 #   scripts/power/results/<日時>_<label>.json
 #   scripts/power/results/<日時>_<label>.pftrace
@@ -31,6 +35,8 @@ Usage: measure.sh <label> <renderer: gl|canvas|none> <rate> [duration_s=300] [wa
 Options:
   --serial <serial>   XIG05 の adb シリアル (24d12b4c を含むもののみ。環境変数 POWER_SERIAL でも可)
   -h, --help          このヘルプ
+Environment:
+  POWER_FPS=<30|60|90|120>  オーバーレイの描画 fps (省略時は指定しない)
 EOF
 }
 
@@ -90,6 +96,16 @@ esac
 if ! printf '%s' "$RATE" | grep -Eq '^[0-9]+([.][0-9]+)?$'; then
   echo "error: rate must be a non-negative number (got '$RATE')" >&2
   exit 2
+fi
+FPS="${POWER_FPS:-}"
+if [ -n "$FPS" ]; then
+  case "$FPS" in
+    30|60|90|120) ;;
+    *)
+      echo "error: POWER_FPS must be one of 30, 60, 90, 120 (got '$FPS')" >&2
+      exit 2
+      ;;
+  esac
 fi
 if ! printf '%s' "$DURATION_S" | grep -Eq '^[0-9]+$' || [ "$DURATION_S" -lt 1 ]; then
   echo "error: duration_s must be a positive integer (got '$DURATION_S')" >&2
@@ -207,6 +223,7 @@ PERFETTO_PID=""
 REMOTE_CFG=""
 REMOTE_TRACE=""
 APP_PID=""
+RESTORE_FPS=0
 
 cleanup() {
   local rc=$?
@@ -228,6 +245,11 @@ cleanup() {
         adb_cmd shell settings put system screen_off_timeout "$ORIG_SCREEN_OFF_TIMEOUT" >/dev/null 2>&1
       fi
     fi
+    if [ "${RESTORE_FPS:-0}" = "1" ]; then
+      # 計測で変えた描画 fps を既定の 60 に戻す。保存が終わるまで待ってから止める。
+      adb_cmd shell am start -n "$ACT" --es cmd fps --ei fps 60 >/dev/null 2>&1
+      sleep 1
+    fi
     adb_cmd shell am force-stop "$PKG" >/dev/null 2>&1
     if [ -n "${REMOTE_CFG:-}" ]; then
       adb_cmd shell rm -f "$REMOTE_CFG" >/dev/null 2>&1
@@ -245,7 +267,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "[power] label=$LABEL renderer=$RENDERER rate=$RATE duration=${DURATION_S}s warmup=${WARMUP_S}s" >&2
+echo "[power] label=$LABEL renderer=$RENDERER rate=$RATE fps=${FPS:-default} duration=${DURATION_S}s warmup=${WARMUP_S}s" >&2
 echo "[power] device: $DEVICE_MODEL (sdk $DEVICE_SDK) serial=$SERIAL transport=$TRANSPORT" >&2
 
 # --- 端末の準備 ---------------------------------------------------------------
@@ -305,7 +327,13 @@ stop_overlay() {
 
 start_overlay() {
   local out i
-  out="$(adb_cmd shell am start -n "$ACT" --es cmd start --es channel synthetic --es renderer "$RENDERER" --ef rate "$RATE" 2>&1 | tr -d '\r' || true)"
+  # FPS は検証済みの数字だけ。空なら --ei fps 自体を渡さない (従来の動作)。
+  local fps_arg=""
+  if [ -n "$FPS" ]; then
+    fps_arg="--ei fps $FPS"
+  fi
+  # shellcheck disable=SC2086
+  out="$(adb_cmd shell am start -n "$ACT" --es cmd start --es channel synthetic --es renderer "$RENDERER" --ef rate "$RATE" $fps_arg 2>&1 | tr -d '\r' || true)"
   if printf '%s' "$out" | grep -qiE '(^|[^a-z])error'; then
     echo "error: am start failed: $out" >&2
     return 1
@@ -337,8 +365,11 @@ if [ "$RENDERER" = "none" ]; then
   APP_PID=""
   echo "[power] baseline: overlay stopped, app force-stopped" >&2
 else
+  if [ -n "$FPS" ]; then
+    RESTORE_FPS=1
+  fi
   start_overlay
-  echo "[power] started overlay renderer=$RENDERER rate=$RATE pid=$APP_PID" >&2
+  echo "[power] started overlay renderer=$RENDERER rate=$RATE fps=${FPS:-default} pid=$APP_PID" >&2
 fi
 
 echo "[power] warmup ${WARMUP_S}s ..." >&2
@@ -474,7 +505,7 @@ python3 - \
   "$TMP_DIR/display_start.txt" "$TMP_DIR/display_end.txt" \
   "$TMP_DIR/battery_start.txt" "$TMP_DIR/battery_end.txt" \
   "$WARNINGS_FILE" \
-  "$RESULT_JSON" "$STEM" "$TRACE_BASE" "$LABEL" "$RENDERER" "$RATE" \
+  "$RESULT_JSON" "$STEM" "$TRACE_BASE" "$LABEL" "$RENDERER" "$RATE" "$FPS" \
   "$DURATION_S" "$WARMUP_S" "$SERIAL" "$TRANSPORT" "$DEVICE_MODEL" "$DEVICE_SDK" \
   "$STARTED_AT" "$FINISHED_AT" "$CLK_TCK" "$FIXED_BRIGHTNESS" "$T_BEFORE" "$T_AFTER" \
   "$APP_PID" \
@@ -492,10 +523,10 @@ import sys
     battery_start_path, battery_end_path, warnings_path,
 ) = sys.argv[1:11]
 (
-    result_path, stem, trace_base, label, renderer, rate, duration_s, warmup_s,
+    result_path, stem, trace_base, label, renderer, rate, fps, duration_s, warmup_s,
     serial, transport, device_model, device_sdk, started_at, finished_at,
     clk_tck, brightness, t_before, t_after, app_pid,
-) = sys.argv[11:30]
+) = sys.argv[11:31]
 
 
 def read_text(path):
@@ -783,6 +814,7 @@ result = {
     "conditions": {
         "renderer": renderer,
         "rate": float(rate),
+        "fps": int(fps) if fps else None,
         "duration_s": int(duration_s),
         "warmup_s": int(warmup_s),
         "brightness": int(brightness),
@@ -854,8 +886,9 @@ with open(sys.argv[1], "r", encoding="utf-8") as f:
 
 c = r["conditions"]
 print("=== Power measurement: %s ===" % r["label"])
-print("condition : renderer=%s rate=%s duration=%ss warmup=%ss" % (
-    c["renderer"], c["rate"], c["duration_s"], c["warmup_s"]))
+print("condition : renderer=%s rate=%s fps=%s duration=%ss warmup=%ss" % (
+    c["renderer"], c["rate"], c.get("fps") if c.get("fps") is not None else "default",
+    c["duration_s"], c["warmup_s"]))
 print("device    : %s (sdk %s) serial=%s (%s)" % (
     r["device"]["model"], r["device"]["sdk"], r["device"]["serial"], r["device"]["transport"]))
 print("power     : avg %.1f mA, %.1f mV, %.1f mW (%d samples, span %.1fs)" % (

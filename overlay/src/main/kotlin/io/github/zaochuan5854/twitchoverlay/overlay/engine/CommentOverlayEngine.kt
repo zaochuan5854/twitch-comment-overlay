@@ -1,10 +1,12 @@
 package io.github.zaochuan5854.twitchoverlay.overlay.engine
 
+import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
 import android.view.Choreographer
+import android.view.Display
 import android.view.View
 import io.github.zaochuan5854.twitchoverlay.danmaku.DanmakuField
 import io.github.zaochuan5854.twitchoverlay.danmaku.FieldConfig
@@ -41,6 +43,10 @@ import kotlinx.coroutines.sync.withLock
  *   (`Dispatchers.Default.limitedParallelism(1)`) で順番に行う。
  * - 描画ループはエンジンスレッドで [Choreographer] のフレームコールバックを受けて回す。
  *   アクティブなコメントが 0 件になったら次のコールバックを登録せず止める。
+ * - 設定 fps が画面のリフレッシュレートより低いときは、描かない vsync を飛ばすため、
+ *   次のコールバックを [Choreographer.postFrameCallbackDelayed] で次に描く vsync の手前まで遅らせる。
+ *   画面のリフレッシュレートは変えず、描かない vsync のフレーム処理 (Choreographer のコールバックと
+ *   vsync の要求) を減らす。vsync 周期が取れないときや fps ≥ リフレッシュレートのときは今までどおり。
  */
 class CommentOverlayEngine(
     private val renderer: CommentRenderer,
@@ -86,6 +92,7 @@ class CommentOverlayEngine(
     private var fieldHeightPx = 0
     private var appliedDurationSec = currentSettings.durationSec
     private var appliedFps = currentSettings.fps
+    private var appliedVsyncPeriodNanos = 0L
     private var frameLoopRunning = false
     private var lastDrawnFrameTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS
 
@@ -102,6 +109,16 @@ class CommentOverlayEngine(
         postOnEngine { onViewSizeChanged(width, height) }
     }
 
+    /** 表示中ディスプレイ (既定ディスプレイ) のリフレッシュレートをメインスレッドで読むためのもの。 */
+    private val displayManager: DisplayManager? = view.context.getSystemService(DisplayManager::class.java)
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) updateRefreshRate()
+        }
+    }
+
     init {
         field.onEvicted = { slot -> onSlotEvicted(slot) }
         engineHandler.post { initializeOnEngine() }
@@ -114,6 +131,9 @@ class CommentOverlayEngine(
             postOnEngine { onViewSizeChanged(initialWidth, initialHeight) }
         }
         view.addOnLayoutChangeListener(layoutChangeListener)
+
+        displayManager?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+        updateRefreshRate()
     }
 
     /**
@@ -180,6 +200,7 @@ class CommentOverlayEngine(
         cancelSource()
         engineScope.cancel()
         view.removeOnLayoutChangeListener(layoutChangeListener)
+        displayManager?.unregisterDisplayListener(displayListener)
         engineHandler.post {
             stopFrameLoop()
             field.clear()
@@ -203,6 +224,16 @@ class CommentOverlayEngine(
         activeGeneration.incrementAndGet()
         sourceJob?.cancel()
         sourceJob = null
+    }
+
+    /**
+     * 表示中ディスプレイのリフレッシュレートをメインスレッドで読み、エンジンスレッドへ渡す。
+     * 画面のモードは変えない (読むだけ)。取れないときは 0 (不明) を渡し、ペーシングしない。
+     */
+    private fun updateRefreshRate() {
+        val display = displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: view.display
+        val refreshRateHz = display?.mode?.refreshRate ?: 0f
+        postOnEngine { appliedVsyncPeriodNanos = EngineMath.vsyncPeriodNanos(refreshRateHz) }
     }
 
     // --- ワーカースレッド ---
@@ -352,7 +383,27 @@ class CommentOverlayEngine(
         if (!frameLoopRunning) return
         frameLoopRunning = false
         lastDrawnFrameTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS
+        // 遅延して登録したコールバックもここで消える。
         choreographer?.removeFrameCallback(frameCallback)
+    }
+
+    /**
+     * 次のフレームコールバックを登録する。
+     * 設定 fps が画面のリフレッシュレートより低ければ、次に描く vsync の手前まで遅らせる
+     * (vsync 周期が不明、または fps ≥ リフレッシュレートなら今までどおり毎 vsync)。
+     */
+    private fun postNextFrame(choreographer: Choreographer, fps: Int) {
+        val delayMillis = EngineMath.framePacingDelayMillis(
+            lastDrawnFrameTimeNanos = lastDrawnFrameTimeNanos,
+            nowNanos = System.nanoTime(),
+            fps = fps,
+            vsyncPeriodNanos = appliedVsyncPeriodNanos,
+        )
+        if (delayMillis > 0) {
+            choreographer.postFrameCallbackDelayed(frameCallback, delayMillis.toLong())
+        } else {
+            choreographer.postFrameCallback(frameCallback)
+        }
     }
 
     private fun onFrame(frameTimeNanos: Long) {
@@ -366,7 +417,9 @@ class CommentOverlayEngine(
 
         val settings = currentSettings
         if (!EngineMath.shouldDrawFrame(lastDrawnFrameTimeNanos, frameTimeNanos, settings.fps)) {
-            choreographer.postFrameCallback(frameCallback)
+            // 早く起きすぎた (遅延登録が狙った vsync より前に来た) ときの安全策。
+            // 描かずに、最後に描いたフレームを基準に置き直す。
+            postNextFrame(choreographer, settings.fps)
             return
         }
 
@@ -383,7 +436,7 @@ class CommentOverlayEngine(
             return
         }
         if (renderingEnabled && !released) {
-            choreographer.postFrameCallback(frameCallback)
+            postNextFrame(choreographer, settings.fps)
         } else {
             frameLoopRunning = false
             lastDrawnFrameTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS
