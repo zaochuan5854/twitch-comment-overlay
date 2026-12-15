@@ -99,6 +99,9 @@ Python 3 も必要 (`analyze.py` と結果の集計で使う)。
   `OverlayDebugActivity` と擬似コメントをソースセット設定で共有する。release には含めない。
 - `androidx.profileinstaller` と手書きの `baseline-prof.txt` (`:app` と `:overlay`) を
   含み、APK の `assets/dexopt/baseline.prof` / `baseline.profm` にプロファイルが入る。
+  プロファイルは `overlay.engine.**` / `overlay.render.**` / `danmaku.**` /
+  `twitch.chat.**` / オーバーレイのサービスとウィンドウ、コルーチンと OkHttp の
+  WebSocket 受信経路をワイルドカード規則 (`L.../**;` と `HSPL.../**->**(**)**`) で覆う。
 
 ### インストールと AOT コンパイル
 
@@ -113,9 +116,11 @@ POWER_SERIAL=<XIG05 の adb シリアル> scripts/power/install_benchmark.sh
 - 動作:
   1. `./gradlew :app:assembleBenchmark`
   2. `adb -s <serial> install -r app/build/outputs/apk/benchmark/app-benchmark.apk`
-  3. `adb -s <serial> shell cmd package compile -m speed-profile -f io.github.zaochuan5854.twitchoverlay`
+  3. `adb -s <serial> shell am broadcast -a androidx.profileinstaller.action.INSTALL_PROFILE io.github.zaochuan5854.twitchoverlay/androidx.profileinstaller.ProfileInstallReceiver`
+     で APK 埋め込みの `assets/dexopt/baseline.prof` を端末のプロファイルディレクトリに適用する
+  4. `adb -s <serial> shell cmd package compile -m speed-profile -f io.github.zaochuan5854.twitchoverlay`
      でベースラインプロファイルに基づく AOT コンパイルを即時に行い、計測を定常状態で始める
-  4. コンパイル結果と `dumpsys package dexopt` の状態を表示する
+  5. コンパイル結果と `dumpsys package dexopt` の状態を表示する
 - JAVA_HOME が未設定で `/home/user/android-sdk/android-studio/jbr` があればそれを使う。
   初回は `local.properties` に `sdk.dir` を設定しておく (コミットしない)。
 

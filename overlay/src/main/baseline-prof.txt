@@ -4,6 +4,10 @@
 # code that runs continuously while the overlay is visible: the foreground
 # service, overlay window, comment engine, rendering (GL/Canvas/rasterizer/
 # emote) and the synthetic comment source used by the measurement build.
+#
+# Wildcard syntax follows the official baseline profile rule format:
+#   L<package>/**;              for all classes in the package hierarchy
+#   HSPL<package>/**->**(**)**  for all methods (including constructors) of them
 
 # --- Overlay service / window / controller ----------------------------------
 Lio/github/zaochuan5854/twitchoverlay/overlay/OverlayService;
@@ -14,6 +18,8 @@ Lio/github/zaochuan5854/twitchoverlay/overlay/OverlayNetwork;
 Lio/github/zaochuan5854/twitchoverlay/overlay/OverlaySettings;
 Lio/github/zaochuan5854/twitchoverlay/overlay/OverlaySettingsStore;
 HSPLio/github/zaochuan5854/twitchoverlay/overlay/OverlayService;->**(**)**
+HSPLio/github/zaochuan5854/twitchoverlay/overlay/OverlayWindow;->**(**)**
+HSPLio/github/zaochuan5854/twitchoverlay/overlay/OverlayController;->**(**)**
 
 # --- Comment engine (frame loop, synthetic comments) ------------------------
 Lio/github/zaochuan5854/twitchoverlay/overlay/engine/**;
@@ -27,35 +33,35 @@ HSPLio/github/zaochuan5854/twitchoverlay/overlay/render/**->**(**)**
 # Kotlin coroutines: flow/channel loop of the comment source and chat client,
 # main/IO dispatchers and suspension/resume.
 Lkotlinx/coroutines/flow/**;
-HSPLkotlinx/coroutines/flow/**->**(**)
+HSPLkotlinx/coroutines/flow/**->**(**)**
 Lkotlinx/coroutines/channels/**;
-HSPLkotlinx/coroutines/channels/**->**(**)
+HSPLkotlinx/coroutines/channels/**->**(**)**
 Lkotlinx/coroutines/scheduling/**;
-HSPLkotlinx/coroutines/scheduling/**->**(**)
+HSPLkotlinx/coroutines/scheduling/**->**(**)**
 Lkotlinx/coroutines/android/**;
-HSPLkotlinx/coroutines/android/**->**(**)
-HSPLkotlinx/coroutines/Dispatchers;->**(**)
-HSPLkotlinx/coroutines/BuildersKt;->**(**)
-HSPLkotlinx/coroutines/JobSupport;->**(**)
-HSPLkotlinx/coroutines/AbstractCoroutine;->**(**)
-HSPLkotlinx/coroutines/StandaloneCoroutine;->**(**)
-HSPLkotlinx/coroutines/DeferredCoroutine;->**(**)
-HSPLkotlinx/coroutines/CancellableContinuationImpl;->**(**)
+HSPLkotlinx/coroutines/android/**->**(**)**
+HSPLkotlinx/coroutines/Dispatchers;->**(**)**
+HSPLkotlinx/coroutines/BuildersKt;->**(**)**
+HSPLkotlinx/coroutines/JobSupport;->**(**)**
+HSPLkotlinx/coroutines/AbstractCoroutine;->**(**)**
+HSPLkotlinx/coroutines/StandaloneCoroutine;->**(**)**
+HSPLkotlinx/coroutines/DeferredCoroutine;->**(**)**
+HSPLkotlinx/coroutines/CancellableContinuationImpl;->**(**)**
 
 # OkHttp: Twitch IRC WebSocket receive path (RealWebSocket / reader / writer),
 # HTTP connection, and Okio buffering used for every incoming frame.
 Lokhttp3/internal/ws/**;
-HSPLokhttp3/internal/ws/**->**(**)
+HSPLokhttp3/internal/ws/**->**(**)**
 Lokhttp3/internal/connection/**;
-HSPLokhttp3/internal/connection/**->**(**)
+HSPLokhttp3/internal/connection/**->**(**)**
 Lokhttp3/internal/http1/**;
-HSPLokhttp3/internal/http1/**->**(**)
-HSPLokhttp3/WebSocketListener;->**(**)
-HSPLokhttp3/OkHttpClient;->**(**)
-HSPLokhttp3/Request;->**(**)
-HSPLokhttp3/Response;->**(**)
-HSPLokhttp3/RealCall;->**(**)
-HSPLokio/Buffer;->**(**)
-HSPLokio/RealBufferedSource;->**(**)
-HSPLokio/RealBufferedSink;->**(**)
-HSPLokio/Okio;->**(**)
+HSPLokhttp3/internal/http1/**->**(**)**
+HSPLokhttp3/WebSocketListener;->**(**)**
+HSPLokhttp3/OkHttpClient;->**(**)**
+HSPLokhttp3/Request;->**(**)**
+HSPLokhttp3/Response;->**(**)**
+HSPLokhttp3/RealCall;->**(**)**
+HSPLokio/Buffer;->**(**)**
+HSPLokio/RealBufferedSource;->**(**)**
+HSPLokio/RealBufferedSink;->**(**)**
+HSPLokio/Okio;->**(**)**

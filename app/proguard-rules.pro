@@ -1,30 +1,26 @@
 # R8/ProGuard rules for release and benchmark builds.
 #
 # Consumer rules shipped in the AAR/JAR artifacts (OkHttp, DataStore, Coil,
-# Compose, kotlinx.coroutines, kotlinx.serialization) are still applied by AGP.
-# The rules below keep the reflection / service-loader entry points that are
-# easy to break when R8 runs in full mode, and document why they are needed.
+# Compose, kotlinx.coroutines, kotlinx.serialization, androidx.startup) are
+# applied by AGP. The rules below keep only reflection / service-loader entry
+# points that are easy to break when R8 runs in full mode, and document why
+# each one is needed. Do not keep whole app packages: that would disable the
+# optimizations the benchmark build is supposed to measure.
 
-# --- General / Kotlin / reflection -------------------------------------------
-# Kotlin metadata and annotations are read by reflection (serialization,
-# Compose tooling, libraries). EnclosingMethod/InnerClasses are used by
-# reflective access to inner classes.
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,AnnotationDefault
+# --- Reflection attributes ---------------------------------------------------
+# kotlinx.serialization and Compose inspect annotations and generic signatures.
+-keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,AnnotationDefault
 
 # --- Android manifest components ---------------------------------------------
-# Application, Activity and Service classes are instantiated by the framework
-# through AndroidManifest.xml. AGP generates keep rules for them, but keep the
-# no-argument constructors explicit so R8 never strips them.
--keepclassmembers class io.github.zaochuan5854.twitchoverlay..* {
-    public <init>();
-}
--keepnames class io.github.zaochuan5854.twitchoverlay.TwitchOverlayApp
--keepnames class io.github.zaochuan5854.twitchoverlay.MainActivity
--keepnames class io.github.zaochuan5854.twitchoverlay.overlay.OverlayService
+# Application, Activity and Service classes (TwitchOverlayApp, MainActivity,
+# OverlayService, benchmark-only OverlayDebugActivity) are instantiated by the
+# framework by name. AGP's aapt_rules already emits an exact `-keep class
+# <component> { <init>(); }` rule for every component in the merged manifest,
+# so no additional app-package keep rule is needed here.
 
 # --- OkHttp ----------------------------------------------------------------
-# Optional platforms that OkHttp probes reflectively/at runtime. They are not
-# on Android, so silence missing-class warnings.
+# Optional TLS providers / annotations that OkHttp probes via Class.forName are
+# not shipped on Android; silence missing-class warnings.
 -dontwarn javax.annotation.**
 -dontwarn org.codehaus.mojo.animal_sniffer.**
 -dontwarn org.conscrypt.**
@@ -32,20 +28,23 @@
 -dontwarn org.openjsse.**
 -dontwarn okhttp3.internal.platform.**
 
-# OkHttp's TLS socket adapters look up Android framework methods by name.
-# Keep the platform/adaptor classes and their members so reflection resolves
-# against the real class in release builds.
--keep class okhttp3.internal.platform.** { *; }
--keep class okhttp3.internal.platform.android.** { *; }
-# The WebSocket listener is called back from OkHttp's reader/writer threads.
+# PlatformInitializer is registered by class name in the manifest through
+# androidx.startup. Keep its name and no-arg constructor.
+-keep class okhttp3.internal.platform.PlatformInitializer {
+    public <init>();
+}
+
+# The Twitch IRC client subclasses WebSocketListener. OkHttp invokes its
+# callbacks from the reader/writer threads; keep the listener API and callback
+# overrides so R8 class merging/renaming cannot drop the wiring.
 -keep class okhttp3.WebSocketListener { *; }
 -keepclassmembers class * extends okhttp3.WebSocketListener {
     public *;
 }
 
 # --- DataStore -------------------------------------------------------------
-# DataStore Preferences loads the preference key/Storage via generated code,
-# and NativeSharedCounter exposes a JNI method.
+# Mirrors androidx.datastore consumer rules: NativeSharedCounter exposes a JNI
+# method, and Preferences proto messages access fields by descriptor.
 -keepclasseswithmembernames,includedescriptorclasses class androidx.datastore.core.NativeSharedCounter {
     native <methods>;
 }
@@ -54,16 +53,21 @@
 }
 
 # --- Coil 3 -----------------------------------------------------------------
-# Coil calls into target subclasses; its consumer rules note that R8 9.0+
-# vertical class merging on GenericViewTarget breaks image rendering.
+# Mirrors the coil-core consumer rule: R8 9.0+ vertical class merging of
+# GenericViewTarget into its subclasses drops super calls to Target's default
+# methods and breaks image rendering.
 -keep class * extends coil3.target.GenericViewTarget { *; }
 -dontwarn coil3.PlatformContext
 
 # --- kotlinx.coroutines ------------------------------------------------------
-# Several coroutine state fields are updated via AtomicReferenceFieldUpdater,
-# which requires the field names to remain unchanged. The Main dispatcher and
-# exception pre-handler are discovered through META-INF/services (ServiceLoader).
+# Several coroutine state fields and kotlin.coroutines.SafeContinuation are
+# updated via AtomicReferenceFieldUpdater, which requires field names to remain.
+# AndroidDispatcherFactory / AndroidExceptionPreHandler are discovered through
+# META-INF/services (ServiceLoader); keep the names and constructors.
 -keepclassmembers class kotlinx.coroutines.** {
+    volatile <fields>;
+}
+-keepclassmembers class kotlin.coroutines.SafeContinuation {
     volatile <fields>;
 }
 -keep class kotlinx.coroutines.android.AndroidDispatcherFactory { *; }
@@ -84,15 +88,21 @@
 -keepclassmembers public class **$$serializer {
     private ** descriptor;
 }
-# Don't warn about the ClassValue cache that is not available on Android.
+# Java ClassValue cache is unavailable on Android (guarded by a runtime check).
 -dontwarn kotlinx.serialization.internal.ClassValueReferences
 
 # --- Jetpack Compose ---------------------------------------------------------
-# Compose ships consumer rules; keep the reflection-sensitive hooks here as well
-# so they stay covered if the dependency rules change.
--keepclassmembers class androidx.compose.runtime.** {
+# Compose ships consumer rules; these mirror the reflection-sensitive hooks so
+# they stay covered if dependency rules change.
+-keepclassmembers,allowshrinking,allowobfuscation class androidx.compose.runtime.** {
     static void throw*Exception(...);
+    static void throw*ExceptionForNullCheck(...);
     static java.lang.Void throw*Exception(...);
+    static java.lang.Void throw*ExceptionForNullCheck(...);
+    static java.lang.String exceptionMessage*(...);
+    java.lang.String exceptionMessage*(...);
+    static void compose*RuntimeError(...);
+    static java.lang.Void compose*RuntimeError(...);
 }
 -keep,allowobfuscation,allowshrinking class * extends androidx.compose.ui.node.ModifierNodeElement
 -keepclassmembers class androidx.compose.ui.platform.ViewLayerContainer {

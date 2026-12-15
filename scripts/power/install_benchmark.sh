@@ -21,9 +21,9 @@ APK="$REPO_ROOT/app/build/outputs/apk/benchmark/app-benchmark.apk"
 usage() {
   cat <<'EOF'
 Usage: install_benchmark.sh [--serial <adb serial>]
-Build :app:assembleBenchmark, install it on XIG05, and run
-`cmd package compile -m speed-profile -f` so measurements start from a
-profile-compiled steady state.
+Build :app:assembleBenchmark, install it on XIG05, install the Baseline Profile
+from the APK, and run `cmd package compile -m speed-profile -f` so measurements
+start from a profile-compiled steady state.
 
 Options:
   --serial <serial>   XIG05 の adb シリアル (24d12b4c を含むもののみ)
@@ -94,6 +94,10 @@ fi
 if [ -z "${JAVA_HOME:-}" ] && [ -x /home/user/android-sdk/android-studio/jbr/bin/java ]; then
   export JAVA_HOME=/home/user/android-sdk/android-studio/jbr
 fi
+if [ -z "${ANDROID_HOME:-}" ] && [ -d /home/user/Android/Sdk ]; then
+  export ANDROID_HOME=/home/user/Android/Sdk
+  export ANDROID_SDK_ROOT="$ANDROID_HOME"
+fi
 
 echo "[benchmark] building :app:assembleBenchmark ..." >&2
 (cd "$REPO_ROOT" && ./gradlew :app:assembleBenchmark)
@@ -106,11 +110,23 @@ fi
 echo "[benchmark] installing $APK on $SERIAL_ARG ($DEVICE_MODEL) ..." >&2
 "$ADB_BIN" -s "$SERIAL_ARG" install -r "$APK"
 
+# APK 埋め込みの baseline.prof は、初回起動時の ProfileInstaller またはこの broadcast で
+# 端末のプロファイルディレクトリにコピーされる。compile より先に適用しておく。
+echo "[benchmark] installing baseline profile into $PKG ..." >&2
+PROFILE_OUT="$("$ADB_BIN" -s "$SERIAL_ARG" shell am broadcast \
+  -a androidx.profileinstaller.action.INSTALL_PROFILE \
+  "$PKG/androidx.profileinstaller.ProfileInstallReceiver" 2>&1 | tr -d '\r' || true)"
+printf '%s\n' "$PROFILE_OUT"
+
 echo "[benchmark] compiling $PKG with speed-profile ..." >&2
-COMPILE_OUT="$("$ADB_BIN" -s "$SERIAL_ARG" shell cmd package compile -m speed-profile -f "$PKG" 2>&1 | tr -d '\r')"
+set +e
+COMPILE_OUT="$("$ADB_BIN" -s "$SERIAL_ARG" shell cmd package compile -m speed-profile -f "$PKG" 2>&1)"
+COMPILE_RC=$?
+set -e
+COMPILE_OUT="$(printf '%s' "$COMPILE_OUT" | tr -d '\r')"
 printf '%s\n' "$COMPILE_OUT"
-if printf '%s' "$COMPILE_OUT" | grep -qiE '(^|[^a-z])(error|failure|failed)([^a-z]|$)'; then
-  echo "error: speed-profile compilation failed for $PKG" >&2
+if [ "$COMPILE_RC" -ne 0 ] || printf '%s' "$COMPILE_OUT" | grep -qiE '(^|[^a-z])(error|failure|failed)([^a-z]|$)'; then
+  echo "error: speed-profile compilation failed for $PKG (exit $COMPILE_RC)" >&2
   exit 1
 fi
 
@@ -119,7 +135,7 @@ echo "[benchmark] dexopt status:"
 "$ADB_BIN" -s "$SERIAL_ARG" shell dumpsys package dexopt 2>/dev/null \
   | tr -d '\r' \
   | awk -v pkg="[$PKG]" '
-      $0 == pkg { show = 1 }
+      index($0, pkg) == 1 { show = 1 }
       show { print }
       show && /^$/ { exit }
     ' || true
