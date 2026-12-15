@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="overlay_accessibility_label">Twitch コメントオーバーレイ</string>
+    <string name="overlay_accessibility_description">コメントを画面の上に表示するだけで、画面の内容の読み取りや操作は行いません。一部のアプリでコメント表示中にタップが効かなくなる問題を防ぐために使います。</string>
+    <string name="overlay_accessibility_summary">コメントの表示のみ (画面の読み取り・操作は行いません)</string>
+</resources>

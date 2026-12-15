@@ -18,6 +18,7 @@ Main features:
 - Appearance settings: flowing duration, text size, display area, text and outline colors (10 presets plus custom RGB hex), and opacity.
 - Power presets (パフォーマンス / バランス / バッテリー / カスタム), refresh-divisor frame rates, ADPF CPU hints, and optional low-resolution GL rendering.
 - Touch-through overlay window, pause/resume/stop notification actions, and drawing stops when there are no active comments or the screen is off.
+- Optional compatibility mode (accessibility service) so taps still work in security-sensitive apps such as GitHub or banking apps that ignore touches under untrusted overlays.
 
 ## 2. Requirements
 
@@ -31,6 +32,15 @@ Main features:
 Search for a channel by name. The search runs after 300 ms without input; live channels are listed first by descending viewer count, followed by offline channels. Tap a channel to start the overlay. When the search box is empty, recent channels are shown. If search fails, the entered name can be started directly as a channel login.
 
 The overlay runs in a foreground service. The app shows a running banner with a Stop button, and the notification has Pause/Resume and Stop actions. Pausing or turning off the screen stops drawing and clears the comments currently on screen; chat reception continues. Taps pass through the overlay to the app underneath.
+
+### Compatibility mode (tap through in security-sensitive apps)
+
+- **Why it exists**: apps such as GitHub and banking apps use `filterTouchesWhenObscured` for safety and discard taps while an untrusted window is on top of them. Android marks those taps with `FLAG_WINDOW_IS_OBSCURED` for the normal overlay window (`TYPE_APPLICATION_OVERLAY`), and the normal window's alpha is capped (usually 0.8) for the same reason. While comments are flowing over those apps, taps can therefore stop working.
+- **What it does**: enabling this app's accessibility service in system settings makes the overlay a `TYPE_ACCESSIBILITY_OVERLAY` window through that service. This is a trusted overlay: touches are not marked obscured, so taps work normally in those apps too, and opacity can be shown up to 100%. Rendering, frame pacing, presets, and touch-through behavior are otherwise unchanged. Compatibility mode is optional; without it everything works exactly as before.
+- **What it does not do**: the service does not read or operate your screen. It only draws comments. It retrieves no window content, uses no gestures, no key-event filtering, and no touch exploration, handles no accessibility events, and uses no polling or wake locks.
+- **How to enable**: the first time you return to the app after granting the overlay permission (and once on the next overlay start if you already had the permission before this feature), an explanation appears with 「有効にする」 and 「今はしない」. You can reopen the same explanation from Settings → 「タップを確実に通す (アクセシビリティ)」. 「有効にする」 opens the system accessibility settings; choose this app and turn it ON. The app cannot toggle the service itself.
+- **Restricted settings on Android 13+**: if the app was installed outside a store (for example from a GitHub Releases APK), Android requires an extra step first: 設定 → アプリ → このアプリ → 右上のメニュー → 「制限付き設定を許可」, then 設定 → アクセシビリティ → this app → ON. The app shows these steps before opening accessibility settings.
+- **Trade-offs**: Android shows its standard strong warning such as "full control of the device" for every app using this setting. Some banking or payment apps may show a warning while any accessibility app is enabled. You can use the app without compatibility mode, and you can turn the service off at any time in system settings. Normal mode still requires the overlay permission and the existing permission flow is unchanged; compatibility mode itself does not use that permission.
 
 ### Presets
 
@@ -63,18 +73,18 @@ The settings screen includes:
 - Emotes on/off.
 - Live preview of text color, outline color, opacity, and text size.
 - Text color and outline color: 10 presets plus a custom 6-digit hex value.
-- Opacity (10–100%) and ADPF hint on/off.
+- Opacity (10–100%), the compatibility-mode item 「タップを確実に通す (アクセシビリティ)」 with its current ON/OFF state and explanation/settings button, and ADPF hint on/off.
 - Low-resolution rendering on/off, shown only in カスタム.
 
 Low-resolution rendering shrinks the GL draw buffer to 0.75× in each dimension and lets the display scale it up; text becomes slightly softer.
 
-The overlay window's alpha is capped by the system's maximum obscuring opacity for touch (normally 0.8) so that touches still reach the app below. The effective opacity is the setting multiplied by that cap.
+In normal mode, the overlay window's alpha is capped by the system's maximum obscuring opacity for touch (normally 0.8) so that touches still reach the app below; the effective opacity is the setting multiplied by that cap. In compatibility mode (accessibility overlay) there is no cap, so the setting is applied as-is up to 100%.
 
 ## 4. How it works
 
 - **OpenGL ES 3 renderer (default)**: comments are drawn with batched instanced drawing. Text bitmaps go into shelf-packed atlas pages (long comments get dedicated textures), and emotes go into a fixed-cell emote atlas with reference counting and LRU eviction. Motion is computed in the vertex shader; each frame sends a single relative-time uniform. `glDrawArraysInstanced` is issued once per texture page.
 - **One wake per frame**: the engine schedules a single wake just before the target vsync and passes the presentation time with `EGL_ANDROID_presentation_time` (present pacing). The frame interval is rounded to an integer multiple of the measured vsync period, and `Surface.setFrameRate` informs the OS of the requested rate. If the EGL extension is unavailable, it falls back to Choreographer callbacks. The draw loop stops completely when no comments are active. ADPF reports per-frame work when enabled.
-- **Touch-passthrough window design**: the overlay is a `TYPE_APPLICATION_OVERLAY` window with `FLAG_NOT_TOUCHABLE`, `FLAG_NOT_FOCUSABLE`, and `FLAG_LAYOUT_IN_SCREEN`, a translucent pixel format, a capped alpha, and a height matching the display area. The GL renderer draws into the window's own Surface obtained through a dedicated Dialog and `Window.takeSurface` instead of a SurfaceView, so there is only one input window and no extra composited layer. The Canvas renderer uses a normal View added by WindowManager.
+- **Touch-passthrough window design**: the overlay is normally a `TYPE_APPLICATION_OVERLAY` window with `FLAG_NOT_TOUCHABLE`, `FLAG_NOT_FOCUSABLE`, and `FLAG_LAYOUT_IN_SCREEN`, a translucent pixel format, a capped alpha, and a height matching the display area. When the optional compatibility mode is enabled, the same window is hosted through the accessibility service's context as a trusted `TYPE_ACCESSIBILITY_OVERLAY` with the same flags and uncapped alpha; enabling or disabling the service moves the window live while keeping the engine and renderer. The GL renderer draws into the window's own Surface obtained through a dedicated Dialog and `Window.takeSurface` instead of a SurfaceView, so there is only one input window and no extra composited layer. The Canvas renderer uses a normal View added by WindowManager.
 - **Canvas renderer kept for comparison**: a hardware-accelerated View draws bitmaps in `onDraw`; the engine computes comment positions and hands them to the UI thread through `FrameHandoff`, and the frame rate is passed with `View.setRequestedFrameRate` (API 35+). It serves as the baseline for measuring the GL renderer.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the detailed design.

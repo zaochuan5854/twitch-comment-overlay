@@ -8,6 +8,11 @@
             android:label="Overlay Debug"
             android:launchMode="singleTask"
             android:theme="@android:style/Theme.Material.NoActionBar" />
+        <activity
+            android:name="io.github.zaochuan5854.twitchoverlay.overlay.SecureDebugActivity"
+            android:exported="true"
+            android:label="Secure Debug"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
     </application>
 
 </manifest>

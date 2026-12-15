@@ -33,6 +33,19 @@ class OverlayAlphaTest {
         assertEquals(0.15f, overlayWindowAlpha(0.5f, 30), DELTA)
     }
 
+    @Test
+    fun accessibilityModeIgnoresObscuringCap() {
+        assertEquals(1f, overlayWindowAlpha(0.8f, 100, accessibilityMode = true), DELTA)
+        assertEquals(0.5f, overlayWindowAlpha(0.8f, 50, accessibilityMode = true), DELTA)
+        assertEquals(0.1f, overlayWindowAlpha(0.8f, 10, accessibilityMode = true), DELTA)
+    }
+
+    @Test
+    fun accessibilityModeStillClampsOpacityToSettingsRange() {
+        assertEquals(0.1f, overlayWindowAlpha(0.8f, 0, accessibilityMode = true), DELTA)
+        assertEquals(1f, overlayWindowAlpha(0.8f, 150, accessibilityMode = true), DELTA)
+    }
+
     private companion object {
         const val DELTA = 1e-6f
     }

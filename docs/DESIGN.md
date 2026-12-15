@@ -26,6 +26,7 @@ Twitch 配信のチャットコメントを、Android のオーバーレイウ�
 | 文字の色 | 10 色のプリセット + 任意の RGB (16 進) | 白 |
 | 縁取りの色 | 10 色のプリセット + 任意の RGB (16 進) | 黒 |
 | 不透明度 | 10〜100 % | 100 % |
+| タップを確実に通す (アクセシビリティ互換モード) | OFF / ON (システム設定で切替) | OFF |
 | CPU の省電力ヒント (ADPF) | ON / OFF (プリセットでは ON) | ON |
 | 低解像度描画 (GL 版のみ、0.75 倍) | カスタムのみ ON / OFF | OFF |
 
@@ -51,7 +52,7 @@ Twitch 配信のチャットコメントを、Android のオーバーレイウ�
 - 例: 120Hz では パフォーマンス 120 / バランス 60 / バッテリー 30、144Hz では 144 / 72 / 36。
 
 - 設定変更は、変更後に到着したコメントから反映する (流れているコメントはそのまま流れきる)。ただし不透明度と表示範囲はウィンドウの属性なので即座に反映する。
-- 不透明度はオーバーレイウィンドウの `alpha` に掛けて適用する (描画コストなし)。ウィンドウの alpha には上限 (通常 0.8、7 章) があるため、実際の不透明度は「上限 × 設定値」になる。設定画面にこの旨を表示する。
+- 不透明度はオーバーレイウィンドウの `alpha` に掛けて適用する (描画コストなし)。通常モードではウィンドウの alpha に上限 (通常 0.8、7 章) があるため、実際の不透明度は「上限 × 設定値」になる。互換モード (アクセシビリティ) が有効なときは上限がなく、設定値がそのまま (最大 100%) 反映される。設定画面に現在のモードに応じた上限を表示する。
 - 文字の色と縁取りの色は、コメントをビットマップ化するときに使う。
 - 設定は Jetpack DataStore (Preferences) に保存する。旧 `fps` キーなどは読まない (未リリースなので移行しない)。
 - ADPF (`PerformanceHintManager`、API 31 以降) は、描画スレッドの 1 フレームの実時間と目標時間 (d × 実測 vsync 周期) を OS に伝え、OS が CPU のクロックやコアを低めに選べるようにする。効果を比べられるよう ON / OFF できる。API 35 以降は `setPreferPowerEfficiency` を渡し、パフォーマンスプリセットだけ false、それ以外は true にする。
@@ -195,15 +196,25 @@ class DanmakuField(capacity: Int, config: FieldConfig) {
 ## 7. オーバーレイと描画 (:overlay)
 
 ### ウィンドウ
-- `TYPE_APPLICATION_OVERLAY`
-- フラグ: `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_IN_SCREEN`。`PixelFormat.TRANSLUCENT`。
-- **`alpha` は `InputManager.getMaximumObscuringOpacityForTouch()` 以下 (通常 0.8) にする**。Android 12 以降はこれを超えると下のアプリにタッチが届かない。
+- 通常モードは `TYPE_APPLICATION_OVERLAY`。
+- フラグ: `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_IN_SCREEN`。`PixelFormat.TRANSLUCENT`。互換モードでもフラグは同じ。
+- **通常モードでは `alpha` を `InputManager.getMaximumObscuringOpacityForTouch()` 以下 (通常 0.8) にする**。Android 12 以降はこれを超えると下のアプリにタッチが届かない。
 - 幅は画面幅、高さは画面高さ × 表示範囲 %、`Gravity.TOP`。カメラの切り欠き領域にも描く (`LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS`)。
 - 画面回転を検知したら W と H を更新する。
 
+#### タッチ透過と互換モード (アクセシビリティ)
+- 通常の `TYPE_APPLICATION_OVERLAY` は信頼されないオーバーレイとして扱われる。Android 12 以降、上に不透明なウィンドウがあるタッチには `FLAG_WINDOW_IS_OBSCURED` が付き、GitHub や銀行アプリなど `filterTouchesWhenObscured` を使うアプリはタップを破棄する。また `alpha` が入力遮蔽上限 (通常 0.8) を超えると下のアプリにタッチが届かなくなる。
+- オプションの互換モードでは、`:overlay` の `OverlayAccessibilityService` (AccessibilityService) の Context から `TYPE_ACCESSIBILITY_OVERLAY` のウィンドウを追加する。アクセシビリティオーバーレイは信頼されたオーバーレイなので、`FLAG_WINDOW_IS_OBSCURED` が付かず、`alpha` の上限も適用されない (設定値どおり最大 100%)。フラグ (`FLAG_NOT_TOUCHABLE` など) は通常モードと同じで、描画・フレームレート・present ペーシング・プリセットは共通。
+- サービスはできる限り受け身にする: `canRetrieveWindowContent="false"`、ジェスチャー・キーイベントフィルタ・タッチ探索なし、画面の内容は読まない。イベント種別 0 は設定 XML に書けない (AAPT が拒否する) ため、最も発生しない `typeAnnouncement` だけを購読し、`onAccessibilityEvent` は何もしない。ポーリングや wake lock は持たない。
+- サービスの接続状態はプロセス内のホルダー (`StateFlow`) で共有する。`OverlayService` がこれを監視し、接続時はアクセシビリティサービスの Context で `TYPE_ACCESSIBILITY_OVERLAY`、切断時は通常の `TYPE_APPLICATION_OVERLAY` にする。表示中に切り替わった場合は旧ウィンドウを隠して新ウィンドウを追加し直し、エンジンとレンダラは維持して View / Surface を付け替える (GL は `surfaceDestroyed` → `surfaceCreated` で既存のウィンドウ再作成経路と同じく EGL window surface を作り直す)。
+- 通常モードは従来どおりオーバーレイ権限 (`SYSTEM_ALERT_WINDOW`) が必要。既存の権限取得フローは変えない。アクセシビリティモード自体はオーバーレイ権限を使わない。
+- 初回説明: オーバーレイ権限が新たに許可されてアプリに戻ったとき、または既存ユーザー (権限がすでに許可済みで機能追加後に初めてオーバーレイを開始するとき) に、日本語の説明を 1 回だけ出す。DataStore の `accessibility_prompt_shown` に記録し、自動では二度出さない。説明では、一部アプリでタップが効かなくなること、有効にすると普通にタップできること、画面の読み取り・操作はしないこと、Android の標準的な強い警告文言、銀行・決済アプリの警告、使わなくてもよいことを伝える。Android 13 以降でストア以外からインストールされたアプリでは、先に「設定 → アプリ → このアプリ → 右上のメニュー → 制限付き設定を許可」を案内してからアクセシビリティ設定を開く。インストーラは `PackageManager.getInstallSourceInfo` で判定し、不明な場合は案内を出す。
+- 設定画面に「タップを確実に通す (アクセシビリティ)」を置き、`AccessibilityManager.getEnabledAccessibilityServiceList` で判定した ON / OFF を再開時に更新する。ボタンから同じ説明を開き、システムのアクセシビリティ設定へ導く。アプリからサービスの ON / OFF は切り替えられない。
+- トレードオフ: 有効にすると Android が「端末のすべての操作を監視・制御できる」といった標準の強い警告を表示する。銀行・決済アプリがアクセシビリティサービス使用中に警告を出すことがある。アプリ自身は画面内容を読まず操作もしないが、ユーザーがシステム設定で明示的に有効化する必要がある。無効なら従来と完全に同じ動作になる。
+
 ### 前面サービス
 - `foregroundServiceType="specialUse"`。用途の説明を `PROPERTY_SPECIAL_USE_FGS_SUBTYPE` に書く。
-- 権限: `SYSTEM_ALERT_WINDOW`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、`POST_NOTIFICATIONS`、`INTERNET`。
+- 権限: `SYSTEM_ALERT_WINDOW`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、`POST_NOTIFICATIONS`、`INTERNET`。アクセシビリティサービスは `BIND_ACCESSIBILITY_SERVICE` で保護し、`accessibility-service` の設定 XML を宣言する。
 - 通知に「一時停止/再開」と「停止」のアクションを置く。
 - 画面が消えたら描画を止める (受信は続ける)。
 
@@ -217,7 +228,7 @@ class DanmakuField(capacity: Int, config: FieldConfig) {
 `CommentRenderer` インターフェースの裏に 2 つの実装がある。XIG05 での消費電力計測の結果、既定の描画方式は GL 版で、Canvas 版は比較用に残している。
 
 - **A. OpenGL ES 3 (既定)**
-  - 描画先はオーバーレイウィンドウ自身の Surface。専用の `Dialog` のウィンドウを作り、`Window.takeSurface` で受け取った Surface に描画スレッドの EGL コンテキストで描く。SurfaceView は別レイヤーの入力ウィンドウを作り、タッチの透過と不透明度の合成に影響するため使わない。
+  - 描画先はオーバーレイウィンドウ自身の Surface。専用の `Dialog` のウィンドウを作り、`Window.takeSurface` で受け取った Surface に描画スレッドの EGL コンテキストで描く。SurfaceView は別レイヤーの入力ウィンドウを作り、タッチの透過と不透明度の合成に影響するため使わない。通常モードと互換モードの切り替え時も同じ Dialog の再作成経路を使い、Surface の破棄・再作成に追従する。
   - **描画命令をまとめる** (1 フレームの GL 呼び出しをコメント数に依存させない)。
     - コメントアトラス: 文字のビットマップは大きなテクスチャ (ページ) に棚詰めで置く。ページに入らない長いコメントだけ専用テクスチャ。
     - エモートアトラス: エモート画像はキー (ID と解像度) ごとに 1 回だけ固定マスのアトラスに置き、同じエモートを使い回す。表示中のコメントが参照しているものは消さない (参照数)。追い出しは参照 0 のものから LRU。

@@ -36,6 +36,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,11 +54,15 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import io.github.zaochuan5854.twitchoverlay.onboarding.AccessibilityPromptPolicy
+import io.github.zaochuan5854.twitchoverlay.overlay.OverlayAccessibility
 import io.github.zaochuan5854.twitchoverlay.overlay.OverlayController
 import io.github.zaochuan5854.twitchoverlay.overlay.OverlayPermissions
 import io.github.zaochuan5854.twitchoverlay.recent.RecentChannel
 import io.github.zaochuan5854.twitchoverlay.twitch.search.ChannelSearchResult
+import io.github.zaochuan5854.twitchoverlay.ui.AccessibilityExplanationFlow
 import java.text.NumberFormat
+import kotlinx.coroutines.launch
 
 @Composable
 fun ChannelSearchScreen(
@@ -65,11 +70,16 @@ fun ChannelSearchScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
     var pendingStart by remember { mutableStateOf<RecentChannel?>(null) }
     var showPermissionDialog by remember { mutableStateOf(false) }
     var awaitingOverlaySettings by remember { mutableStateOf(false) }
+    var showAccessibilityPrompt by remember { mutableStateOf(false) }
+    var awaitingAccessibilitySettings by remember { mutableStateOf(false) }
+    var accessibilityPromptChannel by remember { mutableStateOf<RecentChannel?>(null) }
+    var resolvingStart by remember { mutableStateOf(false) }
 
     fun doStart(channel: RecentChannel) {
         OverlayController.start(context, channel.login)
@@ -85,7 +95,7 @@ fun ChannelSearchScreen(
         pendingStart?.let { channel -> doStart(channel) }
     }
 
-    fun proceedAfterOverlayPermission(channel: RecentChannel) {
+    fun launchNotificationOrStart(channel: RecentChannel) {
         pendingStart = channel
         val needsNotificationPermission =
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -95,6 +105,32 @@ fun ChannelSearchScreen(
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             doStart(channel)
+        }
+    }
+
+    /**
+     * オーバーレイ権限がそろった後、初回だけ互換モードの説明を出す。
+     * すでに説明済み (またはユーザーがサービスを有効に済み) ならそのまま開始する。
+     */
+    fun proceedAfterOverlayPermission(channel: RecentChannel) {
+        pendingStart = channel
+        if (resolvingStart) return
+        resolvingStart = true
+        scope.launch {
+            try {
+                val promptShown = viewModel.isAccessibilityPromptShown()
+                val accessibilityEnabled = OverlayAccessibility.isEnabled(context)
+                if (AccessibilityPromptPolicy.shouldShowPrompt(promptShown, accessibilityEnabled)) {
+                    viewModel.markAccessibilityPromptShown()
+                    accessibilityPromptChannel = channel
+                    showAccessibilityPrompt = true
+                } else {
+                    if (!promptShown) viewModel.markAccessibilityPromptShown()
+                    launchNotificationOrStart(channel)
+                }
+            } finally {
+                resolvingStart = false
+            }
         }
     }
 
@@ -110,15 +146,25 @@ fun ChannelSearchScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && awaitingOverlaySettings) {
-                awaitingOverlaySettings = false
-                val channel = pendingStart
-                if (channel != null) {
-                    if (OverlayPermissions.canDrawOverlays(context)) {
-                        showPermissionDialog = false
-                        proceedAfterOverlayPermission(channel)
-                    } else {
-                        showPermissionDialog = true
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (awaitingOverlaySettings) {
+                    awaitingOverlaySettings = false
+                    val channel = pendingStart
+                    if (channel != null) {
+                        if (OverlayPermissions.canDrawOverlays(context)) {
+                            showPermissionDialog = false
+                            proceedAfterOverlayPermission(channel)
+                        } else {
+                            showPermissionDialog = true
+                        }
+                    }
+                }
+                if (awaitingAccessibilitySettings) {
+                    awaitingAccessibilitySettings = false
+                    val channel = accessibilityPromptChannel ?: pendingStart
+                    accessibilityPromptChannel = null
+                    if (channel != null) {
+                        launchNotificationOrStart(channel)
                     }
                 }
             }
@@ -181,6 +227,24 @@ fun ChannelSearchScreen(
 
             else -> Unit
         }
+    }
+
+    if (showAccessibilityPrompt) {
+        AccessibilityExplanationFlow(
+            onDismiss = {
+                showAccessibilityPrompt = false
+                val channel = accessibilityPromptChannel
+                accessibilityPromptChannel = null
+                if (channel != null) {
+                    launchNotificationOrStart(channel)
+                }
+            },
+            onOpenAccessibilitySettings = {
+                showAccessibilityPrompt = false
+                awaitingAccessibilitySettings = true
+                context.startActivity(OverlayAccessibility.settingsIntent())
+            },
+        )
     }
 
     if (showPermissionDialog) {

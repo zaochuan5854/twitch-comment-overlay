@@ -44,6 +44,7 @@ fun AppRoot(container: AppContainer) {
         factory = ChannelSearchViewModel.factory(
             channelSearch = container.channelSearch,
             recentChannelsRepository = container.recentChannelsRepository,
+            accessibilityPromptStore = container.overlaySettingsStore,
         )
     )
     val settingsViewModel: SettingsViewModel = viewModel(

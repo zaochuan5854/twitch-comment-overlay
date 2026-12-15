@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -61,12 +62,17 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.zaochuan5854.twitchoverlay.overlay.FrameRateOptions
+import io.github.zaochuan5854.twitchoverlay.overlay.OverlayAccessibility
 import io.github.zaochuan5854.twitchoverlay.overlay.OverlaySettings
 import io.github.zaochuan5854.twitchoverlay.overlay.OverlaySettingsResolver
 import io.github.zaochuan5854.twitchoverlay.overlay.PowerPreset
 import io.github.zaochuan5854.twitchoverlay.overlay.hardwareRefreshRateHz
+import io.github.zaochuan5854.twitchoverlay.ui.AccessibilityExplanationFlow
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -82,6 +88,23 @@ fun SettingsScreen(
     }
     val frameRateOptions = remember(hardwareHz) {
         FrameRateOptions.optionsFor(hardwareHz)
+    }
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var accessibilityEnabled by remember(context) {
+        mutableStateOf(OverlayAccessibility.isEnabled(context))
+    }
+    var showAccessibilityExplanation by remember { mutableStateOf(false) }
+    val maxOverlayOpacity = rememberMaxOverlayOpacity(accessibilityEnabled)
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                accessibilityEnabled = OverlayAccessibility.isEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     Column(
@@ -183,7 +206,7 @@ fun SettingsScreen(
             },
         )
 
-        CommentPreview(settings = settings)
+        CommentPreview(settings = settings, maxOverlayOpacity = maxOverlayOpacity)
 
         SettingColor(
             title = "文字の色",
@@ -208,10 +231,20 @@ fun SettingsScreen(
                 OverlaySettings.OPACITY_RANGE.last.toFloat(),
             steps = OverlaySettings.OPACITY_RANGE.last -
                 OverlaySettings.OPACITY_RANGE.first - 1,
-            footnote = "タッチを下のアプリに通すため、実際の不透明度は最大で約 80% になります",
+            footnote = if (accessibilityEnabled) {
+                "アクセシビリティモードが有効なため、設定した不透明度がそのまま反映されます（最大 100%）"
+            } else {
+                val maxPercent = (maxOverlayOpacity * 100f).roundToInt()
+                "タッチを下のアプリに通すため、実際の不透明度は最大で約 $maxPercent% になります"
+            },
             onCommit = { value ->
                 viewModel.update { it.copy(opacityPercent = value.roundToInt()) }
             },
+        )
+
+        SettingAccessibility(
+            enabled = accessibilityEnabled,
+            onOpenExplanation = { showAccessibilityExplanation = true },
         )
 
         SettingSwitch(
@@ -240,14 +273,64 @@ fun SettingsScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
+
+    if (showAccessibilityExplanation) {
+        AccessibilityExplanationFlow(
+            onDismiss = { showAccessibilityExplanation = false },
+            onOpenAccessibilitySettings = {
+                showAccessibilityExplanation = false
+                context.startActivity(OverlayAccessibility.settingsIntent())
+            },
+        )
+    }
 }
 
 @Composable
-private fun CommentPreview(settings: OverlaySettings) {
+private fun SettingAccessibility(
+    enabled: Boolean,
+    onOpenExplanation: () -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "タップを確実に通す (アクセシビリティ)",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    text = "一部のアプリでコメント表示中にタップが効かなくなるのを防ぎます。画面の内容は読み取りません。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text(
+                text = if (enabled) "ON" else "OFF",
+                style = MaterialTheme.typography.titleMedium,
+                color = if (enabled) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Button(onClick = onOpenExplanation) {
+            Text("説明と設定")
+        }
+    }
+}
+
+@Composable
+private fun CommentPreview(
+    settings: OverlaySettings,
+    maxOverlayOpacity: Float,
+) {
     val density = LocalDensity.current
     val outlineWidthPx = with(density) { settings.textSizeSp.sp.toPx() } * 0.12f
-    val maxOpacity = rememberMaxOverlayOpacity()
-    val previewAlpha = (maxOpacity * settings.opacityPercent / 100f).coerceIn(0f, 1f)
+    val previewAlpha = (maxOverlayOpacity * settings.opacityPercent / 100f).coerceIn(0f, 1f)
     val sampleText = "サンプルコメント wwww"
     val shape = RoundedCornerShape(8.dp)
     val baseStyle = TextStyle(fontSize = settings.textSizeSp.sp)
@@ -352,9 +435,9 @@ private fun readHardwareRefreshRateHz(context: Context): Float {
 }
 
 @Composable
-private fun rememberMaxOverlayOpacity(): Float {
+private fun rememberMaxOverlayOpacity(accessibilityEnabled: Boolean): Float {
     val context = LocalContext.current
-    return remember(context) {
+    val systemMax = remember(context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             context.getSystemService(InputManager::class.java)
                 .maximumObscuringOpacityForTouch
@@ -363,6 +446,7 @@ private fun rememberMaxOverlayOpacity(): Float {
             0.8f
         }
     }
+    return if (accessibilityEnabled) 1f else systemMax
 }
 
 @Composable
