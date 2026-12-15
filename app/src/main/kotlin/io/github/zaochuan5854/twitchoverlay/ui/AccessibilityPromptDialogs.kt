@@ -81,7 +81,7 @@ fun AccessibilityExplanationFlow(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                 ) {
                     Text(
-                        "GitHub や銀行アプリなど一部のアプリは、安全のため、コメント表示中のタップを受け付けません。",
+                        "一部のセキュアなアプリは、安全のため、コメント表示中のタップを受け付けません。",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Spacer(Modifier.height(10.dp))
@@ -92,8 +92,7 @@ fun AccessibilityExplanationFlow(
                     )
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        "ON にするときに Android が出す強い警告は、この設定を使うアプリ共通のものです。" +
-                            "銀行アプリによっては警告が出ることがあります。",
+                        "ON にすると、銀行アプリによっては警告が出ることがあります。",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Spacer(Modifier.height(10.dp))
