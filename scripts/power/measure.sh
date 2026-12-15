@@ -12,6 +12,8 @@
 # 環境変数:
 #   POWER_FPS=<30|60|90|120>  オーバーレイの描画 fps を指定する (省略時は指定しない = 端末の保存値)。
 #                             指定した場合は開始時に `--ei fps` を渡し、終了時に fps を 60 に戻す。
+#   POWER_APK=<path>          未インストール時に自動インストールする APK
+#                             (既定: app/build/outputs/apk/debug/app-debug.apk)。
 #
 # 出力:
 #   scripts/power/results/<日時>_<label>.json
@@ -37,6 +39,7 @@ Options:
   -h, --help          このヘルプ
 Environment:
   POWER_FPS=<30|60|90|120>  オーバーレイの描画 fps (省略時は指定しない)
+  POWER_APK=<path>          未インストール時に自動インストールする APK (既定: debug APK)
 EOF
 }
 
@@ -272,13 +275,14 @@ echo "[power] device: $DEVICE_MODEL (sdk $DEVICE_SDK) serial=$SERIAL transport=$
 
 # --- 端末の準備 ---------------------------------------------------------------
 if ! adb_cmd shell pm path "$PKG" >/dev/null 2>&1; then
-  APK="$REPO_ROOT/app/build/outputs/apk/debug/app-debug.apk"
+  APK="${POWER_APK:-$REPO_ROOT/app/build/outputs/apk/debug/app-debug.apk}"
   if [ -f "$APK" ]; then
     echo "[power] package not installed; installing $APK" >&2
     adb_cmd install -r "$APK" >/dev/null
   else
     echo "error: $PKG is not installed and APK not found at $APK" >&2
-    echo "       run ./gradlew assembleDebug first, then re-run." >&2
+    echo "       run ./gradlew assembleDebug or scripts/power/install_benchmark.sh first," >&2
+    echo "       then re-run (or set POWER_APK to the APK path)." >&2
     exit 1
   fi
 fi

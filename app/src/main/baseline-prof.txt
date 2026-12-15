@@ -1,0 +1,35 @@
+# Baseline profile for :app
+#
+# Hand-written (Macrobenchmark cannot be run in this environment). Covers the
+# UI startup path and the pure-JVM modules (:danmaku-core and :twitch) whose
+# baseline profiles are not packaged by AGP because they are not Android
+# library modules. The :overlay module ships its own profile in
+# overlay/src/main/baseline-prof.txt; AGP merges both into the APK profile.
+
+# --- App UI / startup --------------------------------------------------------
+Lio/github/zaochuan5854/twitchoverlay/MainActivity;
+Lio/github/zaochuan5854/twitchoverlay/TwitchOverlayApp;
+Lio/github/zaochuan5854/twitchoverlay/AppContainer;
+Lio/github/zaochuan5854/twitchoverlay/ui/**;
+Lio/github/zaochuan5854/twitchoverlay/search/**;
+Lio/github/zaochuan5854/twitchoverlay/settings/**;
+Lio/github/zaochuan5854/twitchoverlay/recent/**;
+HSPLio/github/zaochuan5854/twitchoverlay/MainActivity;->**(**)
+HSPLio/github/zaochuan5854/twitchoverlay/TwitchOverlayApp;->**(**)
+HSPLio/github/zaochuan5854/twitchoverlay/AppContainer;->**(**)
+HSPLio/github/zaochuan5854/twitchoverlay/ui/**->**(**)
+HSPLio/github/zaochuan5854/twitchoverlay/search/**->**(**)
+HSPLio/github/zaochuan5854/twitchoverlay/settings/**->**(**)
+HSPLio/github/zaochuan5854/twitchoverlay/recent/**->**(**)
+
+# --- :danmaku-core (pure JVM module, compiled into the app DEX) --------------
+Lio/github/zaochuan5854/twitchoverlay/danmaku/**;
+HSPLio/github/zaochuan5854/twitchoverlay/danmaku/**->**(**)
+
+# --- :twitch chat receive path (pure JVM module) -----------------------------
+Lio/github/zaochuan5854/twitchoverlay/twitch/chat/**;
+HSPLio/github/zaochuan5854/twitchoverlay/twitch/chat/**->**(**)
+
+# --- :twitch channel search (startup screen) ---------------------------------
+Lio/github/zaochuan5854/twitchoverlay/twitch/search/**;
+HSPLio/github/zaochuan5854/twitchoverlay/twitch/search/**->**(**)

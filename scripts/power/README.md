@@ -3,13 +3,21 @@
 Twitch コメントオーバーレイの描画方式 2 つ (OpenGL ES = `gl`、Canvas = `canvas`) と
 ベースライン (`none`) の消費電力を、XIG05 で再現性よく比べるためのスクリプト群。
 
-アプリのコードは変更しない。計測には `:overlay` のデバッグ用
-`OverlayDebugActivity` (擬似コメント) を使う。
+アプリのコードは変更しない。計測には `:overlay` の計測用
+`OverlayDebugActivity` (擬似コメント) を使う。デバッグビルドと benchmark ビルドの
+両方で使える。
+
+**消費電力の計測には benchmark ビルドを使う。** デバッグビルドはアプリと Android
+フレームワークのコードがインタプリタ実行され、CheckJNI も有効なため、実際の
+リリース版より大幅に重く記録される。benchmark ビルドは release と同じ最適化
+(R8 / shrinkResources / デバッグ不可) をかけ、デバッグ署名と計測用の
+`OverlayDebugActivity`、`<profileable android:shell="true" />` を含む。
 
 ## ファイル
 
 | ファイル | 内容 |
 | --- | --- |
+| `install_benchmark.sh` | benchmark APK をビルドして XIG05 にインストールし、ベースラインプロファイルで AOT コンパイルする |
 | `measure.sh` | 1 条件を計測し、`results/<日時>_<label>.json` と `.pftrace` を保存する |
 | `run_matrix.sh` | `none`、`gl`/`canvas` × rate 1/10/30 を各 2 回 (交互の順) 計測し、Markdown の表を出す |
 | `analyze.py` | Perfetto トレース (`android.power`) から平均電流・電圧・電力を出す |
@@ -42,8 +50,11 @@ Python 3 も必要 (`analyze.py` と結果の集計で使う)。
   シリアルは `adb devices` から自動で選び、ワイヤレス (`adb-24d12b4c-...`) を
   USB (`24d12b4c`) より優先する。`--serial <serial>` または環境変数 `POWER_SERIAL` で
   上書きできるが、`24d12b4c` を含まないシリアルや `ro.product.model != XIG05` の端末は拒否する。
-- デバッグビルドが端末に入っていること (`./gradlew assembleDebug`)。
-  入っていない場合は `app/build/outputs/apk/debug/app-debug.apk` があれば自動でインストールする。
+- 計測用の benchmark ビルドを端末に入れる (推奨)。手順は下の
+  「benchmark ビルドでの計測」を参照。デバッグビルドでも計測できるが、
+  値はリリース版より重くなる。
+  パッケージが未インストールのときは `POWER_APK` の APK を自動でインストールする
+  (既定は `app/build/outputs/apk/debug/app-debug.apk`)。
 - `measure.sh` は毎回次の権限を冪等に付与する:
   - `appops set io.github.zaochuan5854.twitchoverlay SYSTEM_ALERT_WINDOW allow`
   - `pm grant io.github.zaochuan5854.twitchoverlay android.permission.POST_NOTIFICATIONS`
@@ -77,6 +88,61 @@ Python 3 も必要 (`analyze.py` と結果の集計で使う)。
   `batt.current_ua` は XIG05 では充電中に負の値になる (放電時は符号が逆になり得る) ため、
   `analyze.py` は平均電流・電力を絶対値で計算し、符号付き平均も `avg_signed_current_ma` に残す。
 
+## benchmark ビルドでの計測
+
+消費電力と CPU の計測は benchmark ビルドで行う。
+
+- `:app` の `benchmark` ビルドタイプ: `release` を元に R8 (minify + shrinkResources)
+  を有効化、`isDebuggable = false`、デバッグ署名。`<profileable android:shell="true" />`
+  付き (simpleperf / Perfetto で CPU プロファイルを取れる)。
+- `:overlay` の `benchmark` ビルドタイプ: debug ソースセットの
+  `OverlayDebugActivity` と擬似コメントをソースセット設定で共有する。release には含めない。
+- `androidx.profileinstaller` と手書きの `baseline-prof.txt` (`:app` と `:overlay`) を
+  含み、APK の `assets/dexopt/baseline.prof` / `baseline.profm` にプロファイルが入る。
+
+### インストールと AOT コンパイル
+
+```bash
+scripts/power/install_benchmark.sh --serial <XIG05 の adb シリアル>
+# または
+POWER_SERIAL=<XIG05 の adb シリアル> scripts/power/install_benchmark.sh
+```
+
+- シリアルは **必須** (`--serial` または環境変数 `POWER_SERIAL`)。未指定ならエラーになる。
+  `24d12b4c` を含まないシリアルと `ro.product.model != XIG05` の端末は拒否する。
+- 動作:
+  1. `./gradlew :app:assembleBenchmark`
+  2. `adb -s <serial> install -r app/build/outputs/apk/benchmark/app-benchmark.apk`
+  3. `adb -s <serial> shell cmd package compile -m speed-profile -f io.github.zaochuan5854.twitchoverlay`
+     でベースラインプロファイルに基づく AOT コンパイルを即時に行い、計測を定常状態で始める
+  4. コンパイル結果と `dumpsys package dexopt` の状態を表示する
+- JAVA_HOME が未設定で `/home/user/android-sdk/android-studio/jbr` があればそれを使う。
+  初回は `local.properties` に `sdk.dir` を設定しておく (コミットしない)。
+
+### 計測
+
+インストール後は通常どおり `measure.sh` / `run_matrix.sh` を実行する。
+
+```bash
+scripts/power/measure.sh gl_10 gl 10 300 60
+MATRIX_RENDERERS="none gl" bash scripts/power/run_matrix.sh 180 60
+```
+
+- benchmark はデバッグ不可だが、`measure.sh` は `run-as` を使わず、デバッグ可能で
+  あることも前提にしていない (`am start` / `force-stop` / `pidof` / `dumpsys` /
+  `/proc/<pid>/task/*/stat` のみ)。そのまま動く。
+- benchmark が未インストールで `measure.sh` に自動インストールさせたい場合は、
+  `POWER_APK` に benchmark APK を指定する (既定は debug APK のまま):
+
+  ```bash
+  POWER_APK=app/build/outputs/apk/benchmark/app-benchmark.apk \
+    scripts/power/measure.sh gl_10 gl 10 300 60
+  ```
+
+- benchmark を再インストールしたら、毎回 `install_benchmark.sh` を実行して
+  `speed-profile` コンパイルをやり直す。プロファイル更新後に再コンパイルしないと
+  端末のコンパイル状態が古いままになる。
+
 ## 使い方
 
 ### 1 条件を計測する
@@ -105,6 +171,9 @@ scripts/power/measure.sh test_canvas10 canvas 10 20 5
 
 - `label` は結果ファイル名に使われる (`[A-Za-z0-9._-]` 以外は `_` に置換)。
 - `--serial <serial>` でシリアルを明示指定できる。
+- パッケージが未インストールのときだけ `POWER_APK` の APK を自動インストールする
+  (既定は `app/build/outputs/apk/debug/app-debug.apk`)。すでにインストール済みの
+  場合は再インストールしない。
 - 環境変数 `POWER_FPS=<30|60|90|120>` を指定すると、オーバーレイ開始時に `--ei fps` を渡す。
   省略時は指定しない (端末の保存値のまま)。指定した計測は終了時に fps を 60 に戻す。
   結果 JSON の `conditions.fps` に記録される (未指定なら `null`)。
