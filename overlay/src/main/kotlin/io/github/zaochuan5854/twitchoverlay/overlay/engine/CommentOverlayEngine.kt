@@ -728,6 +728,8 @@ class CommentOverlayEngine(
         if (frameLoopRunning && !released && renderingEnabled) {
             choreographer.postFrameCallback(frameCallback)
         }
+        // PRESENT 方式で溜めていたコメントは、もう onPresentFrame で処理されないのでここで追加する。
+        drainPendingComments()
     }
 
     /**
