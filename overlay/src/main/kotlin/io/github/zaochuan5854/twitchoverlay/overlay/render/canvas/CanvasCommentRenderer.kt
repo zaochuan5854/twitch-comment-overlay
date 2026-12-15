@@ -20,7 +20,8 @@ import io.github.zaochuan5854.twitchoverlay.overlay.render.RasterizedComment
  * - それ以外のメソッドはエンジンスレッドから呼ばれる。
  * - [drawFrame] でエンジンスレッドが [CommentMotion] から現在の x を計算し、[FrameHandoff] で
  *   スロットと位置を UI スレッドへ渡す。UI スレッドの onDraw は textBitmap とエモート画像を描く。
- * - 描画ループはロックを持たず、毎フレームのオブジェクト確保をしない。
+ * - フレームの受け渡しは [FrameHandoff] 内のロックで保護し、描画そのものはロックの外で行う。
+ *   毎フレームのオブジェクト確保をしない。
  */
 class CanvasCommentRenderer(context: Context) : CommentRenderer {
     private class CanvasSlot(

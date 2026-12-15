@@ -54,8 +54,8 @@ import kotlin.math.roundToInt
  *
  * 生成と [view] の参照はメインスレッド。それ以外のメソッドはすべてエンジンスレッドから呼ばれる。
  * EGL コンテキストの作成、Surface の受け取り、EGL window surface の生成・破棄はすべて
- * エンジンスレッドで行う。メインスレッドから来る [SurfaceHolder.Callback] とは [lock] で
- * 保護した受け渡し用フィールドだけでやり取りする。
+ * エンジンスレッドで行う。メインスレッドから来る [SurfaceHolder.Callback] や View のレイアウト変更は、
+ * [lock] で保護した Surface の受け渡し用フィールドと、`@Volatile` のサイズ・切り替えフラグを更新する。
  */
 class GlCommentRenderer(context: Context) : CommentRenderer, PresentationTimeRenderer, LowResolutionRenderer {
     private val appContext = context.applicationContext
