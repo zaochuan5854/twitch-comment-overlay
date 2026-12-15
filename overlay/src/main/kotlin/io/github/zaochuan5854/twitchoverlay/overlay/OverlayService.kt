@@ -21,6 +21,7 @@ import android.util.TypedValue
 import android.view.Display
 import androidx.lifecycle.LifecycleService
 import io.github.zaochuan5854.twitchoverlay.overlay.engine.CommentOverlayEngine
+import io.github.zaochuan5854.twitchoverlay.overlay.engine.FramePacing
 import io.github.zaochuan5854.twitchoverlay.overlay.engine.SyntheticCommentSource
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentRenderer
 import io.github.zaochuan5854.twitchoverlay.overlay.render.DefaultCommentRasterizer
@@ -62,6 +63,8 @@ class OverlayService : LifecycleService() {
     private var renderer: CommentRenderer? = null
     private var rendererKind: RendererKind? = null
     private var engine: CommentOverlayEngine? = null
+    private var pacing: FramePacing? = null
+    private var enginePacing: FramePacing? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -135,7 +138,9 @@ class OverlayService : LifecycleService() {
                         ?.let { name -> RendererKind.entries.firstOrNull { it.name.equals(name, ignoreCase = true) } }
                         ?: DEFAULT_RENDERER
                     val syntheticRate = intent.getDoubleExtra(EXTRA_SYNTHETIC_RATE, 0.0)
-                    startOrSwitchChannel(newChannel, kind, syntheticRate)
+                    val requestedPacing = intent.getStringExtra(EXTRA_PACING)
+                        ?.let { name -> FramePacing.entries.firstOrNull { it.name.equals(name, ignoreCase = true) } }
+                    startOrSwitchChannel(newChannel, kind, syntheticRate, requestedPacing)
                 }
                 return START_STICKY
             }
@@ -170,8 +175,18 @@ class OverlayService : LifecycleService() {
         super.onDestroy()
     }
 
-    private fun startOrSwitchChannel(newChannel: String, kind: RendererKind, syntheticRate: Double) {
-        Log.d(TAG, "Start: channel=$newChannel renderer=$kind syntheticRate=$syntheticRate")
+    private fun startOrSwitchChannel(
+        newChannel: String,
+        kind: RendererKind,
+        syntheticRate: Double,
+        requestedPacing: FramePacing?,
+    ) {
+        pacing = requestedPacing
+        Log.d(
+            TAG,
+            "Start: channel=$newChannel renderer=$kind syntheticRate=$syntheticRate " +
+                "pacing=${requestedPacing ?: DEFAULT_PACING}",
+        )
         channelLogin = newChannel
         paused = false
         val engine = ensureEngine(kind)
@@ -199,20 +214,22 @@ class OverlayService : LifecycleService() {
             }
         }
 
-    /** [kind] の描画でエンジンを用意する。描画方式が変わったら作り直す。 */
+    /** [kind] の描画でエンジンを用意する。描画方式やフレームタイミング方式が変わったら作り直す。 */
     private fun ensureEngine(kind: RendererKind): CommentOverlayEngine {
+        val effectivePacing = pacing ?: DEFAULT_PACING
         val current = engine
-        if (current != null && rendererKind == kind) return current
+        if (current != null && rendererKind == kind && enginePacing == effectivePacing) return current
         releaseEngine()
         val newRenderer = when (kind) {
             RendererKind.GL -> GlCommentRenderer(this)
             RendererKind.CANVAS -> CanvasCommentRenderer(this)
         }
         val spToPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 1f, resources.displayMetrics)
-        val newEngine = CommentOverlayEngine(newRenderer, rasterizer, spToPx)
+        val newEngine = CommentOverlayEngine(newRenderer, rasterizer, spToPx, effectivePacing)
         newEngine.updateSettings(settings)
         renderer = newRenderer
         rendererKind = kind
+        enginePacing = effectivePacing
         engine = newEngine
         return newEngine
     }
@@ -222,6 +239,7 @@ class OverlayService : LifecycleService() {
         engine = null
         renderer = null
         rendererKind = null
+        enginePacing = null
         overlayWindow.hide()
     }
 
@@ -371,8 +389,12 @@ class OverlayService : LifecycleService() {
         internal const val EXTRA_CHANNEL = "io.github.zaochuan5854.twitchoverlay.overlay.extra.CHANNEL"
         internal const val EXTRA_RENDERER = "io.github.zaochuan5854.twitchoverlay.overlay.extra.RENDERER"
         internal const val EXTRA_SYNTHETIC_RATE = "io.github.zaochuan5854.twitchoverlay.overlay.extra.SYNTHETIC_RATE"
+        internal const val EXTRA_PACING = "io.github.zaochuan5854.twitchoverlay.overlay.extra.PACING"
 
         /** 既定の描画方式。消費電力の比較 (P5) の結果で決める。 */
         internal val DEFAULT_RENDERER = RendererKind.GL
+
+        /** 既定のフレームタイミング方式。 */
+        internal val DEFAULT_PACING = FramePacing.PRESENT
     }
 }

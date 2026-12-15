@@ -10,6 +10,7 @@ import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
+import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES30
 import android.opengl.GLUtils
@@ -19,9 +20,12 @@ import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.View
+import io.github.zaochuan5854.twitchoverlay.overlay.OverlaySettings
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentMotion
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentRenderer
 import io.github.zaochuan5854.twitchoverlay.overlay.render.EmotePlacement
+import io.github.zaochuan5854.twitchoverlay.overlay.render.LowResolutionRenderer
+import io.github.zaochuan5854.twitchoverlay.overlay.render.PresentationTimeRenderer
 import io.github.zaochuan5854.twitchoverlay.overlay.render.RasterizedComment
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -29,6 +33,7 @@ import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
  * OpenGL ES 3 による [CommentRenderer] の実装。docs/DESIGN.md 7 章「描画方式」の A。
@@ -52,7 +57,7 @@ import kotlin.math.max
  * エンジンスレッドで行う。メインスレッドから来る [SurfaceHolder.Callback] とは [lock] で
  * 保護した受け渡し用フィールドだけでやり取りする。
  */
-class GlCommentRenderer(context: Context) : CommentRenderer {
+class GlCommentRenderer(context: Context) : CommentRenderer, PresentationTimeRenderer, LowResolutionRenderer {
     private val appContext = context.applicationContext
     private val debuggable = (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
@@ -67,6 +72,18 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
     private var releasing: Boolean = false
     private var released: Boolean = false
     private var destroyWaiter: CountDownLatch? = null
+
+    // --- 低解像度描画・表示時刻指定 (メインスレッドとエンジンスレッドで共有) ---
+    @Volatile private var lowResolutionEnabled: Boolean = false
+    @Volatile private var presentationTimeSupported: Boolean = false
+    @Volatile private var logicalWidth: Int = 0
+    @Volatile private var logicalHeight: Int = 0
+    @Volatile private var resolutionDirty: Boolean = true
+
+    // エンジンスレッドだけが触る。
+    private var presentationTimeForSwap: Long = NO_PRESENTATION_TIME
+    private var appliedBufferWidth: Int = -1
+    private var appliedBufferHeight: Int = -1
 
     // --- エンジンスレッドだけが触る状態 ---
     private var engineThreadRecorded = false
@@ -160,8 +177,9 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
 
     internal val surfaceCallback: SurfaceHolder.Callback2 = object : SurfaceHolder.Callback2 {
         override fun surfaceCreated(holder: SurfaceHolder) {
-            val surface = holder.surface
             val frame = holder.surfaceFrame
+            updateLogicalSizeIfUnset(frame.width(), frame.height())
+            val surface = holder.surface
             synchronized(lock) {
                 if (releasing || released) return
                 pendingSurface = surface
@@ -174,6 +192,7 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         }
 
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            updateLogicalSizeIfUnset(width, height)
             val surface = holder.surface
             synchronized(lock) {
                 if (releasing || released) return
@@ -259,6 +278,48 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
     /** ウィンドウのコンテンツとして置く透明な View (レイアウトサイズをエンジンに伝えるだけ)。 */
     override val view: View = View(appContext)
 
+    init {
+        view.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+            val width = right - left
+            val height = bottom - top
+            if (width <= 0 || height <= 0) return@addOnLayoutChangeListener
+            if (width == logicalWidth && height == logicalHeight) return@addOnLayoutChangeListener
+            logicalWidth = width
+            logicalHeight = height
+            resolutionDirty = true
+        }
+    }
+
+    override val supportsPresentationTime: Boolean
+        get() = presentationTimeSupported
+
+    override fun drawFrameAt(presentationTimeNanos: Long) {
+        val previous = presentationTimeForSwap
+        presentationTimeForSwap = presentationTimeNanos
+        try {
+            drawFrame(presentationTimeNanos)
+        } finally {
+            presentationTimeForSwap = previous
+        }
+    }
+
+    override fun setLowResolution(enabled: Boolean) {
+        if (lowResolutionEnabled == enabled) return
+        lowResolutionEnabled = enabled
+        resolutionDirty = true
+    }
+
+    private fun updateLogicalSizeIfUnset(fallbackWidth: Int, fallbackHeight: Int) {
+        if (logicalWidth > 0 && logicalHeight > 0) return
+        val width = view.width.takeIf { it > 0 } ?: fallbackWidth
+        val height = view.height.takeIf { it > 0 } ?: fallbackHeight
+        if (width > 0 && height > 0) {
+            logicalWidth = width
+            logicalHeight = height
+            resolutionDirty = true
+        }
+    }
+
     override fun addComment(slot: Int, comment: RasterizedComment, motion: CommentMotion) {
         if (isReleased()) {
             comment.textBitmap?.recycle()
@@ -317,10 +378,14 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         }
         if (hasInstances) {
             GLES30.glUseProgram(programId)
-            if (viewportUniformWidth != viewportWidth || viewportUniformHeight != viewportHeight) {
-                GLES30.glUniform2f(viewportLocation, viewportWidth.toFloat(), viewportHeight.toFloat())
-                viewportUniformWidth = viewportWidth
-                viewportUniformHeight = viewportHeight
+            // 座標 (CommentMotion) はウィンドウの論理サイズ、バッファは低解像度なら縮小されている。
+            // uViewport には論理サイズを渡し、glViewport はバッファ全体にする (表示側で拡大される)。
+            val uniformWidth = if (logicalWidth > 0) logicalWidth else viewportWidth
+            val uniformHeight = if (logicalHeight > 0) logicalHeight else viewportHeight
+            if (viewportUniformWidth != uniformWidth || viewportUniformHeight != uniformHeight) {
+                GLES30.glUniform2f(viewportLocation, uniformWidth.toFloat(), uniformHeight.toFloat())
+                viewportUniformWidth = uniformWidth
+                viewportUniformHeight = uniformHeight
             }
             GLES30.glUniform1f(timeLocation, timeBase.relative(frameSec))
             for (i in pages.indices) {
@@ -338,6 +403,14 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         }
 
         if (debuggable) checkGlError("drawFrame")
+        val presentationTime = presentationTimeForSwap
+        if (presentationTime != NO_PRESENTATION_TIME && presentationTimeSupported) {
+            if (!EGLExt.eglPresentationTimeANDROID(eglDisplay, surface, presentationTime)) {
+                if (debuggable) {
+                    Log.e(TAG, "eglPresentationTimeANDROID failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+                }
+            }
+        }
         if (!EGL14.eglSwapBuffers(eglDisplay, surface)) {
             if (debuggable) Log.e(TAG, "eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
         }
@@ -472,11 +545,37 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         ensureEngineThread()
         ensureEglContext()
         syncSurfaceIfNeeded()
+        syncResolutionIfNeeded()
         if (contextCurrent) ensureGlResources()
         if (canUseGl()) {
             flushPendingDeletes()
             flushPendingOps()
         }
+    }
+
+    /** 低解像度設定や View のサイズが変わったら、EGL window surface を作り直してバッファを縮小/復元する。 */
+    private fun syncResolutionIfNeeded() {
+        val surface = windowSurface ?: return
+        val logicalW = logicalWidth
+        val logicalH = logicalHeight
+        if (logicalW <= 0 || logicalH <= 0) return
+        val desiredW = if (lowResolutionEnabled) {
+            (logicalW * OverlaySettings.LOW_RESOLUTION_SCALE).roundToInt().coerceAtLeast(1)
+        } else {
+            logicalW
+        }
+        val desiredH = if (lowResolutionEnabled) {
+            (logicalH * OverlaySettings.LOW_RESOLUTION_SCALE).roundToInt().coerceAtLeast(1)
+        } else {
+            logicalH
+        }
+        if (!resolutionDirty && desiredW == appliedBufferWidth && desiredH == appliedBufferHeight) return
+        resolutionDirty = false
+        if (desiredW == appliedBufferWidth && desiredH == appliedBufferHeight) return
+        val config = eglConfig ?: return
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY || eglContext == EGL14.EGL_NO_CONTEXT) return
+        destroyWindowSurfaceOnEngine()
+        createWindowSurfaceOnEngine(surface, logicalW, logicalH, config)
     }
 
     private fun ensureEglContext() {
@@ -491,6 +590,11 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         if (!EGL14.eglInitialize(display, version, 0, version, 1)) {
             Log.e(TAG, "eglInitialize failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
             return
+        }
+        val extensions = EGL14.eglQueryString(display, EGL14.EGL_EXTENSIONS)
+        presentationTimeSupported = extensions?.contains("EGL_ANDROID_presentation_time") == true
+        if (debuggable) {
+            Log.d(TAG, "EGL extensions: eglPresentationTime=$presentationTimeSupported")
         }
         val configAttribs = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
@@ -585,6 +689,28 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
     ) {
         val display = eglDisplay
         val context = eglContext
+        val logicalW = logicalWidth.takeIf { it > 0 } ?: width
+        val logicalH = logicalHeight.takeIf { it > 0 } ?: height
+        val desiredW = if (lowResolutionEnabled) {
+            (logicalW * OverlaySettings.LOW_RESOLUTION_SCALE).roundToInt().coerceAtLeast(1)
+        } else {
+            logicalW
+        }
+        val desiredH = if (lowResolutionEnabled) {
+            (logicalH * OverlaySettings.LOW_RESOLUTION_SCALE).roundToInt().coerceAtLeast(1)
+        } else {
+            logicalH
+        }
+        val geometryApplied = NativeWindowGeometry.setBuffersGeometry(surface, desiredW, desiredH)
+        appliedBufferWidth = desiredW
+        appliedBufferHeight = desiredH
+        if (debuggable) {
+            Log.d(
+                TAG,
+                "setBuffersGeometry(${desiredW}x${desiredH}) applied=$geometryApplied " +
+                    "logical ${logicalW}x${logicalH} lowRes=$lowResolutionEnabled",
+            )
+        }
         val eglSurface = EGL14.eglCreateWindowSurface(display, config, surface, EGL_NONE_ATTRIBS, 0)
         if (eglSurface == EGL14.EGL_NO_SURFACE) {
             Log.e(TAG, "eglCreateWindowSurface failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
@@ -598,10 +724,28 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         }
         eglWindowSurface = eglSurface
         windowSurface = surface
-        viewportWidth = width
-        viewportHeight = height
+        val dimensions = IntArray(1)
+        val bufferWidth = if (EGL14.eglQuerySurface(display, eglSurface, EGL14.EGL_WIDTH, dimensions, 0)) {
+            dimensions[0]
+        } else {
+            width
+        }
+        val bufferHeight = if (EGL14.eglQuerySurface(display, eglSurface, EGL14.EGL_HEIGHT, dimensions, 0)) {
+            dimensions[0]
+        } else {
+            height
+        }
+        viewportWidth = bufferWidth
+        viewportHeight = bufferHeight
         contextCurrent = true
         EGL14.eglSwapInterval(display, 1)
+        if (debuggable) {
+            Log.d(
+                TAG,
+                "EGL window surface ${bufferWidth}x${bufferHeight} (reported ${width}x${height}) " +
+                    "logical ${logicalWidth}x${logicalHeight} lowRes=$lowResolutionEnabled",
+            )
+        }
     }
 
     /** window surface を current から外して破棄する。コンテキストは可能なら surfaceless で current のままにする。 */
@@ -1407,6 +1551,7 @@ class GlCommentRenderer(context: Context) : CommentRenderer {
         const val TAG = "GlCommentRenderer"
         const val EGL_OPENGL_ES3_BIT_KHR = 0x40
         const val DESTROY_TIMEOUT_MS = 1000L
+        const val NO_PRESENTATION_TIME = Long.MIN_VALUE
         const val NANOS_PER_SECOND: Double = 1_000_000_000.0
         const val ATLAS_PADDING = 1
         const val BYTES_PER_PIXEL = 4

@@ -4,6 +4,8 @@ import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import android.view.Choreographer
 import android.view.Display
@@ -15,6 +17,8 @@ import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentMotion
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentRasterizer
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentRenderer
 import io.github.zaochuan5854.twitchoverlay.overlay.render.CommentStyle
+import io.github.zaochuan5854.twitchoverlay.overlay.render.LowResolutionRenderer
+import io.github.zaochuan5854.twitchoverlay.overlay.render.PresentationTimeRenderer
 import io.github.zaochuan5854.twitchoverlay.overlay.render.RasterizedComment
 import io.github.zaochuan5854.twitchoverlay.twitch.chat.ChatMessage
 import java.util.concurrent.atomic.AtomicLong
@@ -41,18 +45,21 @@ import kotlinx.coroutines.sync.withLock
  * - [CommentRenderer] のメソッドと [DanmakuField] の操作は、専用の [HandlerThread] (エンジンスレッド) だけで行う。
  * - 供給元の Flow の収集とビットマップ化は、1 本のワーカー
  *   (`Dispatchers.Default.limitedParallelism(1)`) で順番に行う。
- * - 描画ループはエンジンスレッドで [Choreographer] のフレームコールバックを受けて回す。
- *   アクティブなコメントが 0 件になったら次のコールバックを登録せず止める。
- * - 設定 fps が画面のリフレッシュレートより低いときは、描かない vsync を飛ばすため、
- *   次のコールバックを [Choreographer.postFrameCallbackDelayed] で次に描く vsync の手前まで遅らせる。
- *   画面のリフレッシュレートは変えず、描かない vsync のフレーム処理 (Choreographer のコールバックと
- *   vsync の要求) を減らす。vsync 周期が取れないときや fps ≥ リフレッシュレートのときは今までどおり。
+ * - 描画ループはエンジンスレッドで回す。既定の [FramePacing.PRESENT] では、次に表示する
+ *   vsync の手前に Handler の 1 回の起床で描き、`EGL_ANDROID_presentation_time` で表示時刻を
+ *   指定する (GL 版で拡張が使えるとき)。Canvas 版や拡張が使えない端末では
+ *   [FramePacing.CHOREOGRAPHER] のフレームコールバックにフォールバックする。
+ *   アクティブなコメントが 0 件になったらループを止める。
+ * - ADPF (`PerformanceHintManager`) が有効なら、描画スレッドの 1 フレームの実時間を報告する。
+ * - 低解像度描画が有効なら、GL 版の描画バッファを縦横 0.75 倍にする。
  */
 class CommentOverlayEngine(
     private val renderer: CommentRenderer,
     private val rasterizer: CommentRasterizer,
     /** sp → px の換算に使う scaledDensity 相当の値。 */
     private val density: Float,
+    /** フレームタイミング方式 (デバッグ・計測用に切り替え可能)。 */
+    private val pacing: FramePacing = FramePacing.PRESENT,
 ) {
     // --- 複数スレッドから読む状態 ---
     @Volatile private var released = false
@@ -67,6 +74,7 @@ class CommentOverlayEngine(
 
     // --- メインスレッドで作る・触るもの ---
     private val view: View = renderer.view
+    private val adpfController = AdpfController(view.context)
     private val engineThread = HandlerThread(THREAD_NAME).apply { start() }
     private val engineHandler = Handler(engineThread.looper)
     private val engineScope = CoroutineScope(SupervisorJob())
@@ -93,12 +101,43 @@ class CommentOverlayEngine(
     private var appliedDurationSec = currentSettings.durationSec
     private var appliedFps = currentSettings.fps
     private var appliedVsyncPeriodNanos = 0L
+    private var nominalVsyncPeriodNanos = 0L
+    private var measuredVsyncPeriodNanos = 0L
+    private var appliedLowResolution = false
+    private var appliedAdpfEnabled = false
+    private var engineThreadId = 0
     private var frameLoopRunning = false
     private var lastDrawnFrameTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS
+
+    // 1 フレーム 1 起床の表示時刻指定モード (PRESENT) の状態。
+    private var usingPresentPacing = false
+    private var phaseNanos = 0L
+    private var phaseCalibratedAtNanos = 0L
+    private var phaseRequestInFlight = false
+    private var waitingForInitialPhase = false
+    private var lastPhaseSampleNanos = 0L
+    private var lastPresentationTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS
+    private var presentationDueNanos = 0L
+    private var pendingPresentationTimeNanos = 0L
+    private var pendingDueNanos = 0L
+    private val pendingComments = ArrayDeque<PendingComment>()
+
+    private class PendingComment(
+        val generation: Long,
+        val comment: RasterizedComment,
+    )
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         onFrame(frameTimeNanos)
     }
+
+    private val presentFrameRunnable = Runnable { onPresentFrame() }
+
+    private val phaseCallback = Choreographer.FrameCallback { frameTimeNanos ->
+        onPhaseCalibrated(frameTimeNanos)
+    }
+
+    private val periodFollowUpRunnable = Runnable { requestPhaseCalibration() }
 
     private val layoutChangeListener = View.OnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
         val width = right - left
@@ -187,6 +226,7 @@ class CommentOverlayEngine(
                 stopFrameLoop()
                 field.clear()
                 activeCount = 0
+                dropPendingComments()
                 renderer.clear()
             }
         }
@@ -205,9 +245,11 @@ class CommentOverlayEngine(
             stopFrameLoop()
             field.clear()
             activeCount = 0
+            dropPendingComments()
             try {
                 renderer.release()
             } finally {
+                adpfController.close()
                 Looper.myLooper()?.quitSafely()
             }
         }
@@ -233,7 +275,8 @@ class CommentOverlayEngine(
     private fun updateRefreshRate() {
         val display = displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: view.display
         val refreshRateHz = display?.mode?.refreshRate ?: 0f
-        postOnEngine { appliedVsyncPeriodNanos = EngineMath.vsyncPeriodNanos(refreshRateHz) }
+        val periodNanos = EngineMath.vsyncPeriodNanos(refreshRateHz)
+        postOnEngine { onVsyncPeriodChanged(periodNanos) }
     }
 
     // --- ワーカースレッド ---
@@ -284,9 +327,21 @@ class CommentOverlayEngine(
 
     private fun initializeOnEngine() {
         choreographer = Choreographer.getInstance()
-        appliedDurationSec = currentSettings.durationSec
-        appliedFps = currentSettings.fps
+        engineThreadId = Process.myTid()
+        val settings = currentSettings
+        appliedDurationSec = settings.durationSec
+        appliedFps = settings.fps
         renderer.setFrameRate(appliedFps)
+        appliedLowResolution = settings.lowResolution
+        (renderer as? LowResolutionRenderer)?.setLowResolution(appliedLowResolution)
+        appliedAdpfEnabled = settings.adpfEnabled
+        if (appliedAdpfEnabled) {
+            adpfController.setEnabled(
+                enabled = true,
+                threadId = engineThreadId,
+                targetNanos = EngineMath.targetIntervalNanos(appliedFps),
+            )
+        }
     }
 
     private fun applySettingsOnEngine() {
@@ -306,7 +361,61 @@ class CommentOverlayEngine(
         if (settings.fps != appliedFps) {
             appliedFps = settings.fps
             renderer.setFrameRate(settings.fps)
+            if (appliedAdpfEnabled) {
+                adpfController.updateTarget(EngineMath.targetIntervalNanos(settings.fps))
+            }
         }
+        if (settings.lowResolution != appliedLowResolution) {
+            appliedLowResolution = settings.lowResolution
+            (renderer as? LowResolutionRenderer)?.setLowResolution(settings.lowResolution)
+        }
+        if (settings.adpfEnabled != appliedAdpfEnabled) {
+            appliedAdpfEnabled = settings.adpfEnabled
+            adpfController.setEnabled(
+                enabled = settings.adpfEnabled,
+                threadId = engineThreadId,
+                targetNanos = EngineMath.targetIntervalNanos(appliedFps),
+            )
+        }
+    }
+
+    private fun onVsyncPeriodChanged(periodNanos: Long) {
+        if (periodNanos == nominalVsyncPeriodNanos) return
+        nominalVsyncPeriodNanos = periodNanos
+        measuredVsyncPeriodNanos = 0L
+        appliedVsyncPeriodNanos = periodNanos
+        // vsync の並びが変わったので位相を取り直す。
+        if (!frameLoopRunning || !usingPresentPacing) return
+        if (periodNanos <= 0L) {
+            fallbackToChoreographerLoop()
+            return
+        }
+        engineHandler.removeCallbacks(presentFrameRunnable)
+        cancelCalibrationCallbacks()
+        waitingForInitialPhase = true
+        requestPhaseCalibration()
+    }
+
+    private fun cancelCalibrationCallbacks() {
+        phaseRequestInFlight = false
+        choreographer?.removeFrameCallback(phaseCallback)
+        engineHandler.removeCallbacks(periodFollowUpRunnable)
+    }
+
+    /**
+     * Choreographer の frameTimeNanos から測った実測の vsync 周期を採用する。
+     * DisplayManager の refreshRate は公称値 (XIG05 の 120Hz は実際には約 8.35ms 間隔) なので、
+     * 測った周期のほうを使わないと描画時刻がだんだん vsync からずれる。
+     */
+    private fun applyMeasuredVsyncPeriod(periodNanos: Long) {
+        if (periodNanos <= 0L) return
+        val nominal = nominalVsyncPeriodNanos
+        if (nominal > 0L) {
+            // 2 周期以上飛んだサンプルなどを弾く。
+            if (periodNanos < nominal * 3L / 4L || periodNanos > nominal * 5L / 4L) return
+        }
+        measuredVsyncPeriodNanos = periodNanos
+        appliedVsyncPeriodNanos = periodNanos
     }
 
     private fun onViewSizeChanged(width: Int, height: Int) {
@@ -336,7 +445,43 @@ class CommentOverlayEngine(
         }
     }
 
+    /**
+     * コメントの追加はテクスチャのアップロードを伴い数 ms かかることがある。
+     * PRESENT 方式のフレームループ中は、次フレームの起床直前ではなくフレームを描いた後の
+     * 余っている時間にまとめて処理する (起床時刻が遅れてフレームを落とすのを防ぐ)。
+     */
     private fun onCommentReady(generation: Long, comment: RasterizedComment) {
+        if (released || !renderingEnabled || generation != activeGeneration.get() || !hasValidSize) {
+            recycleTextBitmap(comment)
+            return
+        }
+        if (usingPresentPacing && frameLoopRunning) {
+            pendingComments.addLast(PendingComment(generation, comment))
+            return
+        }
+        onCommentReadyNow(generation, comment)
+    }
+
+    private fun drainPendingComments() {
+        while (pendingComments.isNotEmpty()) {
+            val pending = pendingComments.removeFirst()
+            if (released || !renderingEnabled || pending.generation != activeGeneration.get() ||
+                !hasValidSize
+            ) {
+                recycleTextBitmap(pending.comment)
+                continue
+            }
+            onCommentReadyNow(pending.generation, pending.comment)
+        }
+    }
+
+    private fun dropPendingComments() {
+        while (pendingComments.isNotEmpty()) {
+            recycleTextBitmap(pendingComments.removeFirst().comment)
+        }
+    }
+
+    private fun onCommentReadyNow(generation: Long, comment: RasterizedComment) {
         if (released || !renderingEnabled || generation != activeGeneration.get() || !hasValidSize) {
             recycleTextBitmap(comment)
             return
@@ -376,15 +521,213 @@ class CommentOverlayEngine(
         val choreographer = choreographer ?: return
         frameLoopRunning = true
         lastDrawnFrameTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS
-        choreographer.postFrameCallback(frameCallback)
+        lastPresentationTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS
+        if (canUsePresentPacing()) {
+            usingPresentPacing = true
+            startPresentLoop()
+        } else {
+            usingPresentPacing = false
+            choreographer.postFrameCallback(frameCallback)
+        }
     }
 
     private fun stopFrameLoop() {
-        if (!frameLoopRunning) return
         frameLoopRunning = false
+        usingPresentPacing = false
+        waitingForInitialPhase = false
+        lastPhaseSampleNanos = 0L
+        cancelCalibrationCallbacks()
         lastDrawnFrameTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS
+        lastPresentationTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS
         // 遅延して登録したコールバックもここで消える。
         choreographer?.removeFrameCallback(frameCallback)
+        engineHandler.removeCallbacks(presentFrameRunnable)
+    }
+
+    private fun canUsePresentPacing(): Boolean {
+        if (pacing != FramePacing.PRESENT) return false
+        if (appliedVsyncPeriodNanos <= 0L) return false
+        val current = renderer
+        return current is PresentationTimeRenderer && current.supportsPresentationTime
+    }
+
+    // --- PRESENT 方式 (1 フレーム 1 起床、EGL_ANDROID_presentation_time) ---
+
+    private fun startPresentLoop() {
+        waitingForInitialPhase = true
+        lastPhaseSampleNanos = 0L
+        requestPhaseCalibration()
+    }
+
+    private fun requestPhaseCalibration() {
+        if (phaseRequestInFlight) return
+        val choreographer = choreographer ?: return
+        phaseRequestInFlight = true
+        choreographer.postFrameCallback(phaseCallback)
+    }
+
+    private fun onPhaseCalibrated(frameTimeNanos: Long) {
+        val previousSampleNanos = lastPhaseSampleNanos
+        phaseNanos = frameTimeNanos
+        phaseCalibratedAtNanos = System.nanoTime()
+        phaseRequestInFlight = false
+        lastPhaseSampleNanos = frameTimeNanos
+
+        if (previousSampleNanos != 0L && frameTimeNanos > previousSampleNanos) {
+            val elapsed = frameTimeNanos - previousSampleNanos
+            val reference = appliedVsyncPeriodNanos
+            if (elapsed >= MIN_PERIOD_SAMPLE_NANOS && reference > 0L) {
+                val count = (elapsed + reference / 2L) / reference
+                if (count > 0L) {
+                    applyMeasuredVsyncPeriod(elapsed / count)
+                }
+            }
+        }
+
+        if (waitingForInitialPhase) {
+            waitingForInitialPhase = false
+            if (frameLoopRunning && !released && usingPresentPacing) {
+                if (appliedVsyncPeriodNanos <= 0L) {
+                    fallbackToChoreographerLoop()
+                    return
+                }
+                scheduleFirstPresentFrame()
+            }
+        }
+
+        // 初回 (またはリフレッシュレート変更後) は、0.5 秒後の位相サンプルとの差から
+        // 公称値ではなく実際の vsync 周期を測る。
+        if (measuredVsyncPeriodNanos <= 0L && frameLoopRunning && usingPresentPacing && !released) {
+            engineHandler.removeCallbacks(periodFollowUpRunnable)
+            engineHandler.postDelayed(periodFollowUpRunnable, PERIOD_FOLLOW_UP_DELAY_MS)
+        }
+    }
+
+    private fun scheduleFirstPresentFrame() {
+        if (!frameLoopRunning || released || !usingPresentPacing) return
+        val periodNanos = appliedVsyncPeriodNanos
+        if (periodNanos <= 0L) {
+            fallbackToChoreographerLoop()
+            return
+        }
+        val now = System.nanoTime()
+        val target = EngineMath.nextVsyncAtOrAfter(
+            phaseNanos = phaseNanos,
+            periodNanos = periodNanos,
+            earliestNanos = now + presentWakeLeadNanos(periodNanos),
+        )
+        schedulePresentFrame(targetNanos = target, dueNanos = target)
+    }
+
+    /**
+     * 表示したい vsync の何ナノ秒前に起きるか。
+     *
+     * バッファは表示の 1 vsync 手前の SurfaceFlinger の合成サイクルに間に合う必要がある。
+     * その書き込みウィンドウの中央 (1.5 vsync 手前) にキューが入るよう、描画時間の目安を足す。
+     */
+    private fun presentWakeLeadNanos(periodNanos: Long): Long =
+        periodNanos * 3L / 2L + PRESENT_WORK_ALLOWANCE_NANOS
+
+    private fun scheduleNextPresentFrame() {
+        if (!frameLoopRunning || released || !usingPresentPacing) return
+        val periodNanos = appliedVsyncPeriodNanos
+        if (periodNanos <= 0L) {
+            fallbackToChoreographerLoop()
+            return
+        }
+        val now = System.nanoTime()
+        val notBefore = now + presentWakeLeadNanos(periodNanos)
+        val natural = EngineMath.selectPresentationTime(
+            dueNanos = presentationDueNanos,
+            lastPresentationNanos = lastPresentationTimeNanos,
+            phaseNanos = phaseNanos,
+            periodNanos = periodNanos,
+        )
+        val minBound = if (lastPresentationTimeNanos == EngineMath.NO_PREVIOUS_FRAME_NANOS) {
+            notBefore
+        } else {
+            maxOf(notBefore, lastPresentationTimeNanos + periodNanos)
+        }
+        val forced = EngineMath.nextVsyncAtOrAfter(phaseNanos, periodNanos, minBound)
+        val late = natural < forced
+        val target = if (late) forced else natural
+        val dueForThisFrame = if (late) target else presentationDueNanos
+        schedulePresentFrame(targetNanos = target, dueNanos = dueForThisFrame)
+        if (now - phaseCalibratedAtNanos >= PHASE_REFRESH_INTERVAL_NANOS) {
+            requestPhaseCalibration()
+        }
+    }
+
+    private fun schedulePresentFrame(targetNanos: Long, dueNanos: Long) {
+        pendingPresentationTimeNanos = targetNanos
+        pendingDueNanos = dueNanos
+        val nowUptimeMillis = SystemClock.uptimeMillis()
+        val nowNanos = System.nanoTime()
+        val wakeLeadNanos = presentWakeLeadNanos(appliedVsyncPeriodNanos)
+        val wakeAtNanos = targetNanos - wakeLeadNanos
+        val wakeUptimeMillis = EngineMath.nanosToUptimeMillis(
+            nowUptimeMillis = nowUptimeMillis,
+            nowNanos = nowNanos,
+            targetNanos = wakeAtNanos,
+        )
+        if (!engineHandler.postAtTime(presentFrameRunnable, wakeUptimeMillis)) {
+            frameLoopRunning = false
+            usingPresentPacing = false
+        }
+    }
+
+    private fun onPresentFrame() {
+        if (!frameLoopRunning || released) return
+        val callbackStartNanos = System.nanoTime()
+        if (!renderingEnabled || !usingPresentPacing) {
+            stopFrameLoop()
+            return
+        }
+        val targetNanos = pendingPresentationTimeNanos
+        val dueForThisFrame = pendingDueNanos
+        val nowSec = EngineMath.nanosToSeconds(targetNanos)
+        field.evictExpired(nowSec)
+        activeCount = field.activeCount
+        val current = renderer
+        if (current is PresentationTimeRenderer && current.supportsPresentationTime) {
+            current.drawFrameAt(targetNanos)
+        } else {
+            current.drawFrame(targetNanos)
+        }
+        adpfController.report(System.nanoTime() - callbackStartNanos)
+        lastPresentationTimeNanos = targetNanos
+        presentationDueNanos = EngineMath.nextPresentationDue(
+            dueNanos = dueForThisFrame,
+            presentedNanos = targetNanos,
+            targetIntervalNanos = EngineMath.targetIntervalNanos(appliedFps),
+        )
+        if (field.activeCount == 0) {
+            // 最後のフレームを描いたら、次を登録せずループを止める。
+            stopFrameLoop()
+        } else if (renderingEnabled && !released) {
+            scheduleNextPresentFrame()
+        } else {
+            stopFrameLoop()
+        }
+        // テクスチャのアップロードは次フレームの起床予約を済ませた後に、余っている時間で行う。
+        drainPendingComments()
+    }
+
+    private fun fallbackToChoreographerLoop() {
+        val choreographer = choreographer
+        if (choreographer == null) {
+            stopFrameLoop()
+            return
+        }
+        usingPresentPacing = false
+        waitingForInitialPhase = false
+        cancelCalibrationCallbacks()
+        engineHandler.removeCallbacks(presentFrameRunnable)
+        lastDrawnFrameTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS
+        lastPresentationTimeNanos = EngineMath.NO_PREVIOUS_FRAME_NANOS
+        if (frameLoopRunning && !released && renderingEnabled) {
+            choreographer.postFrameCallback(frameCallback)
+        }
     }
 
     /**
@@ -408,6 +751,7 @@ class CommentOverlayEngine(
 
     private fun onFrame(frameTimeNanos: Long) {
         if (!frameLoopRunning || released) return
+        val callbackStartNanos = System.nanoTime()
         val choreographer = choreographer
         if (!renderingEnabled || choreographer == null) {
             frameLoopRunning = false
@@ -428,6 +772,7 @@ class CommentOverlayEngine(
         field.evictExpired(nowSec)
         activeCount = field.activeCount
         renderer.drawFrame(frameTimeNanos)
+        adpfController.report(System.nanoTime() - callbackStartNanos)
 
         if (field.activeCount == 0) {
             // 最後のフレームを描いたら、次のコールバックを登録せずループを止める。
@@ -452,5 +797,17 @@ class CommentOverlayEngine(
 
         /** 供給元のバッファ。溢れたら古いコメントを捨てる。 */
         const val BUFFER_CAPACITY = 64
+
+        /** 描画にかかる時間の目安。1.5 vsync 手前の書き込みウィンドウ中央にキューを入れるために足す。 */
+        const val PRESENT_WORK_ALLOWANCE_NANOS = 3_500_000L
+
+        /** 実測の vsync 周期を求める 2 回目の位相サンプルまでの時間。 */
+        const val PERIOD_FOLLOW_UP_DELAY_MS = 500L
+
+        /** これより短い間隔の位相サンプルからは周期を測らない (ジッタの影響が大きい)。 */
+        const val MIN_PERIOD_SAMPLE_NANOS = 50_000_000L
+
+        /** 位相を Choreographer の frameTimeNanos で取り直す間隔。 */
+        const val PHASE_REFRESH_INTERVAL_NANOS = 5_000_000_000L
     }
 }

@@ -137,28 +137,14 @@ fun SettingsScreen(
             },
         )
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "エモート表示",
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                    text = "コメント内のエモート画像を表示する",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Switch(
-                checked = settings.showEmotes,
-                onCheckedChange = { checked ->
-                    viewModel.update { it.copy(showEmotes = checked) }
-                },
-            )
-        }
+        SettingSwitch(
+            title = "エモート表示",
+            description = "コメント内のエモート画像を表示する",
+            checked = settings.showEmotes,
+            onCheckedChange = { checked ->
+                viewModel.update { it.copy(showEmotes = checked) }
+            },
+        )
 
         CommentPreview(settings = settings)
 
@@ -188,6 +174,24 @@ fun SettingsScreen(
             footnote = "タッチを下のアプリに通すため、実際の不透明度は最大で約 80% になります",
             onCommit = { value ->
                 viewModel.update { it.copy(opacityPercent = value.roundToInt()) }
+            },
+        )
+
+        SettingSwitch(
+            title = "CPU の省電力ヒント (ADPF)",
+            description = "描画スレッドの情報を OS に伝えて消費電力を抑える (Android 12 以降)",
+            checked = settings.adpfEnabled,
+            onCheckedChange = { checked ->
+                viewModel.update { it.copy(adpfEnabled = checked) }
+            },
+        )
+
+        SettingSwitch(
+            title = "低解像度描画",
+            description = "省電力、文字が少しぼやけます。GL 版のみ",
+            checked = settings.lowResolution,
+            onCheckedChange = { checked ->
+                viewModel.update { it.copy(lowResolution = checked) }
             },
         )
 
@@ -281,6 +285,35 @@ private fun rememberMaxOverlayOpacity(): Float {
         } else {
             0.8f
         }
+    }
+}
+
+@Composable
+private fun SettingSwitch(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+        )
     }
 }
 
