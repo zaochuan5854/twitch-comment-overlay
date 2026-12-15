@@ -36,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -322,7 +323,7 @@ private fun PowerPreset.label(): String = when (this) {
 @Composable
 private fun rememberHardwareRefreshRateHz(): Float {
     val context = LocalContext.current
-    var hardwareHz by remember(context) { mutableStateOf(readHardwareRefreshRateHz(context)) }
+    var hardwareHz by remember(context) { mutableFloatStateOf(readHardwareRefreshRateHz(context)) }
     DisposableEffect(context) {
         val displayManager = context.getSystemService(DisplayManager::class.java)
         val listener = object : DisplayManager.DisplayListener {
@@ -536,7 +537,7 @@ private fun SettingSlider(
     onCommit: (Float) -> Unit,
     footnote: String? = null,
 ) {
-    var sliderValue by remember(value) { mutableStateOf(value) }
+    var sliderValue by remember(value) { mutableFloatStateOf(value) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(

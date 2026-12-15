@@ -100,6 +100,7 @@ internal class AdpfController(context: Context) {
         targetNanos: Long,
         preferPowerEfficiency: Boolean,
     ): Handle? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
         val manager = appContext.getSystemService(PerformanceHintManager::class.java)
         if (manager == null) {
             Log.w(TAG, "ADPF unavailable: PerformanceHintManager service not found")
