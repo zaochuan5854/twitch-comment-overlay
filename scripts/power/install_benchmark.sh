@@ -135,7 +135,11 @@ echo "[benchmark] dexopt status:"
 "$ADB_BIN" -s "$SERIAL_ARG" shell dumpsys package dexopt 2>/dev/null \
   | tr -d '\r' \
   | awk -v pkg="[$PKG]" '
-      index($0, pkg) == 1 { show = 1 }
-      show { print }
-      show && /^$/ { exit }
+      {
+        stripped = $0
+        sub(/^[ \t]+/, "", stripped)
+        if (stripped == pkg) { show = 1; print; next }
+        if (show && /^  \[/) { exit }
+        if (show) { print }
+      }
     ' || true

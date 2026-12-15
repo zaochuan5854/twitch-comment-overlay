@@ -19,7 +19,7 @@ Twitch コメントオーバーレイの描画方式 2 つ (OpenGL ES = `gl`、C
 | --- | --- |
 | `install_benchmark.sh` | benchmark APK をビルドして XIG05 にインストールし、ベースラインプロファイルで AOT コンパイルする |
 | `measure.sh` | 1 条件を計測し、`results/<日時>_<label>.json` と `.pftrace` を保存する |
-| `run_matrix.sh` | `none`、`gl`/`canvas` × rate 1/10/30 を各 2 回 (交互の順) 計測し、Markdown の表を出す |
+| `run_matrix.sh` | `none`、`gl`/`canvas` × rate 1/10/30 (fps/lowres/ADPF/pacing の指定可) を各 2 回 (交互の順) 計測し、Markdown の表を出す |
 | `analyze.py` | Perfetto トレース (`android.power`) から平均電流・電圧・電力を出す |
 | `README.md` | このファイル |
 
@@ -182,6 +182,20 @@ scripts/power/measure.sh test_canvas10 canvas 10 20 5
 - 環境変数 `POWER_FPS=<30|60|90|120>` を指定すると、オーバーレイ開始時に `--ei fps` を渡す。
   省略時は指定しない (端末の保存値のまま)。指定した計測は終了時に fps を 60 に戻す。
   結果 JSON の `conditions.fps` に記録される (未指定なら `null`)。
+- 環境変数 `POWER_LOWRES=<true|false>` / `POWER_ADPF=<true|false>` を指定すると、
+  オーバーレイ開始時に `--ez lowres` / `--ez adpf` を渡す。省略時は指定しない (端末の保存値のまま)。
+  指定した計測は終了時に lowres を false、ADPF を true に戻す。
+  結果 JSON の `conditions.lowres` / `conditions.adpf` に記録される (未指定なら `null`)。
+- 環境変数 `POWER_PACING=<choreographer|present>` を指定すると、オーバーレイ開始時に
+  `--es pacing` を渡す。設定には保存されない (省略時は既定の `present`)。
+  結果 JSON の `conditions.pacing` に記録される (未指定なら `null`)。
+- 例:
+
+  ```bash
+  # fps 60・低解像度・choreographer 方式で GL 10 件/秒
+  POWER_FPS=60 POWER_LOWRES=true POWER_PACING=choreographer \
+    scripts/power/measure.sh gl_10_lowres_choreo gl 10 180 60
+  ```
 - 何度も計測を続ける場合は電池残量・温度の変化に注意し、`run_matrix.sh` のように交互の順で回す。
 - 出力は `scripts/power/results/<日時>_<label>.json` と同名の `.pftrace`。
   標準出力の最後に `RESULT_JSON=<path>` を出す。充電中など無効な結果には警告と `INVALID` が付く。
@@ -194,12 +208,20 @@ scripts/power/run_matrix.sh [duration_s=300] [warmup_s=60]
 
 - 条件: `none` (ベースライン)、`gl` と `canvas` の rate 1 / 10 / 30 の 7 条件を各 2 回。
 - 環境変数 `MATRIX_RENDERERS` で対象を絞れる (既定 `"none gl canvas"`。例: `MATRIX_RENDERERS="none gl"`)。
+- 環境変数 `MATRIX_RATES` (既定 `"1 10 30"`) でレートを絞れる (例: `MATRIX_RATES="10"`)。
 - 環境変数 `MATRIX_FPS` (例: `"60 120"`) を指定すると、`gl`/`canvas` の各 rate を fps ごとに測る
   (ラベルは `gl_10_fps60_r1`、表の条件名は `gl rate=10 fps=60`)。`none` は fps に依らないので 1 条件のまま。
   省略時は従来どおり fps を指定しない。
-  例: `MATRIX_RENDERERS="none gl" MATRIX_FPS="60 120" bash scripts/power/run_matrix.sh 180 60`
+- 環境変数 `MATRIX_LOWRES` / `MATRIX_ADPF` (それぞれ `true`/`false` の空白区切り) と
+  `MATRIX_PACING` (`choreographer`/`present` の空白区切り) も指定できる。指定した次元の直積を測り、
+  ラベルには `_lowres` (true)、`_noadpf` (false)、`_choreo` (choreographer) が付く
+  (例: `gl_10_fps60_lowres_r1`, `gl_10_fps60_choreo_r1`)。省略時は従来どおり指定しない。
+  例: `MATRIX_RENDERERS="none gl" MATRIX_RATES="10" MATRIX_FPS="60" MATRIX_LOWRES="true" \
+  bash scripts/power/run_matrix.sh 180 60`
 - 順番による偏りを減らすため、前半は順方向、後半は逆方向で回す:
   `none, gl1, gl10, gl30, canvas1, canvas10, canvas30, canvas30, canvas10, canvas1, gl30, gl10, gl1, none`
+- matrix の計測終了時 (エラーや Ctrl-C で終了した場合も含む) に、保存設定を
+  fps 60 / ADPF on / lowres off に戻し、オーバーレイを停止する。
 - 最後に条件ごとの平均電力、ベースラインとの差 (mW)、CPU 秒/分、リフレッシュレート、合成方式の
   Markdown 表を標準出力に出し、`results/<日時>_matrix_summary.md` にも保存する。
 - デフォルト (`300s` + `60s` × 14 回) は約 84 分。DESIGN.md 8 章に合わせるなら
@@ -224,7 +246,7 @@ python3 scripts/power/analyze.py <trace.pftrace> --out summary.json
 
 | 項目 | 意味 |
 | --- | --- |
-| `conditions.renderer` / `rate` / `fps` / `duration_s` / `warmup_s` | 計測条件 (`fps` は `POWER_FPS` 未指定なら `null`) |
+| `conditions.renderer` / `rate` / `fps` / `lowres` / `adpf` / `pacing` / `duration_s` / `warmup_s` | 計測条件 (`fps` / `lowres` / `adpf` / `pacing` は未指定なら `null`) |
 | `valid` / `invalid_reasons` | 有効かどうか。充電中は `charging` で無効 |
 | `charging` / `battery_state` | 計測前後の `dumpsys battery` (AC/USB/Wireless powered、status、level、voltage、temperature)。前後どちらかが充電中なら無効 |
 | `avg_current_ma` | 平均電流の大きさ (mA)。`avg_signed_current_ma` に符号付き平均も残す |

@@ -12,6 +12,12 @@
 # 環境変数:
 #   POWER_FPS=<30|60|90|120>  オーバーレイの描画 fps を指定する (省略時は指定しない = 端末の保存値)。
 #                             指定した場合は開始時に `--ei fps` を渡し、終了時に fps を 60 に戻す。
+#   POWER_LOWRES=<true|false> 低解像度描画を指定する (`--ez lowres`。省略時は保存値のまま)。
+#                             指定した場合は終了時に lowres を false に戻す。
+#   POWER_ADPF=<true|false>   ADPF ヒントの有効/無効を指定する (`--ez adpf`。省略時は保存値のまま)。
+#                             指定した場合は終了時に ADPF を true に戻す。
+#   POWER_PACING=<choreographer|present>
+#                             フレームタイミング方式を指定する (`--es pacing`。設定には保存しない)。
 #   POWER_APK=<path>          未インストール時に自動インストールする APK
 #                             (既定: app/build/outputs/apk/debug/app-debug.apk)。
 #
@@ -39,6 +45,9 @@ Options:
   -h, --help          このヘルプ
 Environment:
   POWER_FPS=<30|60|90|120>  オーバーレイの描画 fps (省略時は指定しない)
+  POWER_LOWRES=<true|false> 低解像度描画 (省略時は保存値のまま)
+  POWER_ADPF=<true|false>   ADPF ヒント (省略時は保存値のまま)
+  POWER_PACING=<choreographer|present> フレームタイミング方式 (省略時は既定の present)
   POWER_APK=<path>          未インストール時に自動インストールする APK (既定: debug APK)
 EOF
 }
@@ -106,6 +115,36 @@ if [ -n "$FPS" ]; then
     30|60|90|120) ;;
     *)
       echo "error: POWER_FPS must be one of 30, 60, 90, 120 (got '$FPS')" >&2
+      exit 2
+      ;;
+  esac
+fi
+LOWRES="${POWER_LOWRES:-}"
+if [ -n "$LOWRES" ]; then
+  case "$LOWRES" in
+    true|false) ;;
+    *)
+      echo "error: POWER_LOWRES must be true or false (got '$LOWRES')" >&2
+      exit 2
+      ;;
+  esac
+fi
+ADPF="${POWER_ADPF:-}"
+if [ -n "$ADPF" ]; then
+  case "$ADPF" in
+    true|false) ;;
+    *)
+      echo "error: POWER_ADPF must be true or false (got '$ADPF')" >&2
+      exit 2
+      ;;
+  esac
+fi
+PACING="${POWER_PACING:-}"
+if [ -n "$PACING" ]; then
+  case "$PACING" in
+    choreographer|present) ;;
+    *)
+      echo "error: POWER_PACING must be choreographer or present (got '$PACING')" >&2
       exit 2
       ;;
   esac
@@ -227,6 +266,7 @@ REMOTE_CFG=""
 REMOTE_TRACE=""
 APP_PID=""
 RESTORE_FPS=0
+RESTORE_ADPF_LOWRES=0
 
 cleanup() {
   local rc=$?
@@ -248,7 +288,14 @@ cleanup() {
         adb_cmd shell settings put system screen_off_timeout "$ORIG_SCREEN_OFF_TIMEOUT" >/dev/null 2>&1
       fi
     fi
-    if [ "${RESTORE_FPS:-0}" = "1" ]; then
+    if [ "${RESTORE_ADPF_LOWRES:-0}" = "1" ]; then
+      # lowres / ADPF は start の extras で保存されるため、既定値
+      # (fps 60 / ADPF on / lowres off) を保存するダミー起動をしてから止める。
+      adb_cmd shell am start -n "$ACT" --es cmd start --es channel synthetic --es renderer gl --ef rate 1 --ei fps 60 --ez adpf true --ez lowres false >/dev/null 2>&1
+      sleep 1
+      adb_cmd shell am start -n "$ACT" --es cmd stop >/dev/null 2>&1
+      sleep 1
+    elif [ "${RESTORE_FPS:-0}" = "1" ]; then
       # 計測で変えた描画 fps を既定の 60 に戻す。保存が終わるまで待ってから止める。
       adb_cmd shell am start -n "$ACT" --es cmd fps --ei fps 60 >/dev/null 2>&1
       sleep 1
@@ -270,7 +317,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "[power] label=$LABEL renderer=$RENDERER rate=$RATE fps=${FPS:-default} duration=${DURATION_S}s warmup=${WARMUP_S}s" >&2
+echo "[power] label=$LABEL renderer=$RENDERER rate=$RATE fps=${FPS:-default} lowres=${LOWRES:-default} adpf=${ADPF:-default} pacing=${PACING:-default} duration=${DURATION_S}s warmup=${WARMUP_S}s" >&2
 echo "[power] device: $DEVICE_MODEL (sdk $DEVICE_SDK) serial=$SERIAL transport=$TRANSPORT" >&2
 
 # --- 端末の準備 ---------------------------------------------------------------
@@ -332,12 +379,21 @@ stop_overlay() {
 start_overlay() {
   local out i
   # FPS は検証済みの数字だけ。空なら --ei fps 自体を渡さない (従来の動作)。
-  local fps_arg=""
+  local fps_arg="" lowres_arg="" adpf_arg="" pacing_arg=""
   if [ -n "$FPS" ]; then
     fps_arg="--ei fps $FPS"
   fi
+  if [ -n "$LOWRES" ]; then
+    lowres_arg="--ez lowres $LOWRES"
+  fi
+  if [ -n "$ADPF" ]; then
+    adpf_arg="--ez adpf $ADPF"
+  fi
+  if [ -n "$PACING" ]; then
+    pacing_arg="--es pacing $PACING"
+  fi
   # shellcheck disable=SC2086
-  out="$(adb_cmd shell am start -n "$ACT" --es cmd start --es channel synthetic --es renderer "$RENDERER" --ef rate "$RATE" $fps_arg 2>&1 | tr -d '\r' || true)"
+  out="$(adb_cmd shell am start -n "$ACT" --es cmd start --es channel synthetic --es renderer "$RENDERER" --ef rate "$RATE" $fps_arg $lowres_arg $adpf_arg $pacing_arg 2>&1 | tr -d '\r' || true)"
   if printf '%s' "$out" | grep -qiE '(^|[^a-z])error'; then
     echo "error: am start failed: $out" >&2
     return 1
@@ -372,8 +428,11 @@ else
   if [ -n "$FPS" ]; then
     RESTORE_FPS=1
   fi
+  if [ -n "$LOWRES" ] || [ -n "$ADPF" ]; then
+    RESTORE_ADPF_LOWRES=1
+  fi
   start_overlay
-  echo "[power] started overlay renderer=$RENDERER rate=$RATE fps=${FPS:-default} pid=$APP_PID" >&2
+  echo "[power] started overlay renderer=$RENDERER rate=$RATE fps=${FPS:-default} lowres=${LOWRES:-default} adpf=${ADPF:-default} pacing=${PACING:-default} pid=$APP_PID" >&2
 fi
 
 echo "[power] warmup ${WARMUP_S}s ..." >&2
@@ -510,6 +569,7 @@ python3 - \
   "$TMP_DIR/battery_start.txt" "$TMP_DIR/battery_end.txt" \
   "$WARNINGS_FILE" \
   "$RESULT_JSON" "$STEM" "$TRACE_BASE" "$LABEL" "$RENDERER" "$RATE" "$FPS" \
+  "$LOWRES" "$ADPF" "$PACING" \
   "$DURATION_S" "$WARMUP_S" "$SERIAL" "$TRANSPORT" "$DEVICE_MODEL" "$DEVICE_SDK" \
   "$STARTED_AT" "$FINISHED_AT" "$CLK_TCK" "$FIXED_BRIGHTNESS" "$T_BEFORE" "$T_AFTER" \
   "$APP_PID" \
@@ -527,10 +587,11 @@ import sys
     battery_start_path, battery_end_path, warnings_path,
 ) = sys.argv[1:11]
 (
-    result_path, stem, trace_base, label, renderer, rate, fps, duration_s, warmup_s,
+    result_path, stem, trace_base, label, renderer, rate, fps,
+    lowres_raw, adpf_raw, pacing_raw, duration_s, warmup_s,
     serial, transport, device_model, device_sdk, started_at, finished_at,
     clk_tck, brightness, t_before, t_after, app_pid,
-) = sys.argv[11:31]
+) = sys.argv[11:34]
 
 
 def read_text(path):
@@ -805,6 +866,10 @@ if analysis.get("samples", 0) < expected_samples:
 
 valid = len(invalid_reasons) == 0
 
+lowres = True if lowres_raw == "true" else False if lowres_raw == "false" else None
+adpf = True if adpf_raw == "true" else False if adpf_raw == "false" else None
+pacing = pacing_raw if pacing_raw else None
+
 result = {
     "label": label,
     "started_at": started_at,
@@ -819,6 +884,9 @@ result = {
         "renderer": renderer,
         "rate": float(rate),
         "fps": int(fps) if fps else None,
+        "lowres": lowres,
+        "adpf": adpf,
+        "pacing": pacing,
         "duration_s": int(duration_s),
         "warmup_s": int(warmup_s),
         "brightness": int(brightness),
@@ -890,8 +958,12 @@ with open(sys.argv[1], "r", encoding="utf-8") as f:
 
 c = r["conditions"]
 print("=== Power measurement: %s ===" % r["label"])
-print("condition : renderer=%s rate=%s fps=%s duration=%ss warmup=%ss" % (
-    c["renderer"], c["rate"], c.get("fps") if c.get("fps") is not None else "default",
+print("condition : renderer=%s rate=%s fps=%s lowres=%s adpf=%s pacing=%s duration=%ss warmup=%ss" % (
+    c["renderer"], c["rate"],
+    c.get("fps") if c.get("fps") is not None else "default",
+    c.get("lowres") if c.get("lowres") is not None else "default",
+    c.get("adpf") if c.get("adpf") is not None else "default",
+    c.get("pacing") if c.get("pacing") is not None else "default",
     c["duration_s"], c["warmup_s"]))
 print("device    : %s (sdk %s) serial=%s (%s)" % (
     r["device"]["model"], r["device"]["sdk"], r["device"]["serial"], r["device"]["transport"]))
