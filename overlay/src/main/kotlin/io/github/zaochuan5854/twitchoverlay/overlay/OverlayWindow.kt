@@ -1,31 +1,50 @@
 package io.github.zaochuan5854.twitchoverlay.overlay
 
+import android.app.Dialog
 import android.content.Context
+import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.drawable.ColorDrawable
 import android.hardware.input.InputManager
 import android.os.Build
 import android.util.Log
+import android.view.ContextThemeWrapper
 import android.view.Gravity
+import android.view.SurfaceHolder
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 
 /**
  * `TYPE_APPLICATION_OVERLAY` の透過ウィンドウを管理する。
  *
  * 幅は画面幅、高さは画面高さ × 表示範囲 %。画面サイズは [WindowManager.currentWindowMetrics] から取る。
+ *
+ * ウィンドウの付け方は 2 通り:
+ * - [show]: 普通の View を [WindowManager.addView] で追加する (Canvas 版)。
+ * - [showWithWindowSurface]: [Dialog] のウィンドウを作り、`Window.takeSurface` でウィンドウ自身の
+ *   Surface を GL 版に渡す。別レイヤーの SurfaceView を作らないので入力ウィンドウは 1 枚だけになる。
  */
 internal class OverlayWindow(context: Context) {
     private val appContext = context.applicationContext
     private val windowManager = appContext.getSystemService(WindowManager::class.java)
     private val maxOverlayAlpha: Float = maximumOverlayAlpha(appContext)
+    private val dialogContext by lazy {
+        ContextThemeWrapper(appContext, R.style.Theme_OverlayWindow)
+    }
 
     private var view: View? = null
+    private var dialog: Dialog? = null
+    private var dialogContent: View? = null
+
+    /** WindowManager に追加されているトップの View (Dialog では DecorView)。 */
+    private var attachedView: View? = null
     private var params: WindowManager.LayoutParams? = null
     private var displayAreaPercent: Int = OverlaySettings().displayAreaPercent
     private var opacityPercent: Int = OverlaySettings().opacityPercent
 
     val isAttached: Boolean
-        get() = view != null
+        get() = attachedView != null
 
     /**
      * [content] (描画の View) をウィンドウとして表示する。同じ View を表示中なら何もしない。
@@ -33,29 +52,91 @@ internal class OverlayWindow(context: Context) {
      */
     fun show(content: View) {
         val existing = view
-        if (existing === content) return
-        if (existing != null) hide()
+        if (existing === content && dialog == null) return
+        if (isAttached) hide()
         val (width, height) = currentGeometry()
         val layoutParams = createLayoutParams(width, height)
         try {
             windowManager.addView(content, layoutParams)
             view = content
+            attachedView = content
             params = layoutParams
         } catch (e: RuntimeException) {
             Log.e(TAG, "Failed to add overlay window", e)
         }
     }
 
+    /**
+     * [content] をコンテンツに持つ [Dialog] のウィンドウを表示し、そのウィンドウ自身の Surface を
+     * [callback] に渡す。同じ [content] を表示中なら何もしない。
+     */
+    fun showWithWindowSurface(content: View, callback: SurfaceHolder.Callback2) {
+        if (dialog != null && dialogContent === content) return
+        if (isAttached) hide()
+        val (width, height) = currentGeometry()
+        val layoutParams = createLayoutParams(width, height)
+        // 前の Dialog を dismiss してもコンテンツ View の親は外れないので、差し替え前に外す。
+        detachFromParent(content)
+        val newDialog = Dialog(dialogContext, R.style.Theme_OverlayWindow)
+        try {
+            val window = newDialog.window
+                ?: throw IllegalStateException("Dialog has no window")
+            window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            window.setAttributes(layoutParams)
+            window.takeSurface(callback)
+            newDialog.setContentView(
+                content,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            newDialog.show()
+            dialog = newDialog
+            dialogContent = content
+            attachedView = window.decorView
+            params = window.attributes
+        } catch (e: RuntimeException) {
+            Log.e(TAG, "Failed to add overlay window surface", e)
+            try {
+                newDialog.dismiss()
+            } catch (dismissError: RuntimeException) {
+                Log.w(TAG, "Failed to dismiss broken overlay dialog", dismissError)
+            }
+            detachFromParent(content)
+        }
+    }
+
     /** ウィンドウを非表示にする (一時停止中)。 */
     fun hide() {
-        val existing = view ?: return
+        val existingDialog = dialog
+        val existingContent = dialogContent
+        val existingView = view
+        dialog = null
+        dialogContent = null
         view = null
+        attachedView = null
         params = null
-        try {
-            windowManager.removeViewImmediate(existing)
-        } catch (e: RuntimeException) {
-            Log.e(TAG, "Failed to remove overlay window", e)
+        if (existingDialog != null) {
+            try {
+                existingDialog.dismiss()
+            } catch (e: RuntimeException) {
+                Log.e(TAG, "Failed to dismiss overlay window", e)
+            }
+            existingContent?.let(::detachFromParent)
+        } else if (existingView != null) {
+            try {
+                windowManager.removeViewImmediate(existingView)
+            } catch (e: RuntimeException) {
+                Log.e(TAG, "Failed to remove overlay window", e)
+            }
         }
+    }
+
+    private fun detachFromParent(view: View) {
+        val parent = view.parent as? ViewGroup ?: return
+        parent.removeView(view)
     }
 
     /** 表示範囲 (%) を更新し、表示中なら高さを更新する。 */
@@ -78,7 +159,7 @@ internal class OverlayWindow(context: Context) {
     }
 
     private fun updateGeometryIfAttached() {
-        val existing = view ?: return
+        val existing = attachedView ?: return
         val layoutParams = params ?: return
         val (width, height) = currentGeometry()
         if (layoutParams.width == width && layoutParams.height == height) return
@@ -92,7 +173,7 @@ internal class OverlayWindow(context: Context) {
     }
 
     private fun updateAlphaIfAttached() {
-        val existing = view ?: return
+        val existing = attachedView ?: return
         val layoutParams = params ?: return
         val alpha = overlayWindowAlpha(maxOverlayAlpha, opacityPercent)
         if (layoutParams.alpha == alpha) return
@@ -128,6 +209,8 @@ internal class OverlayWindow(context: Context) {
             // 切り詰めない。
             fitInsetsTypes = 0
             alpha = overlayWindowAlpha(maxOverlayAlpha, opacityPercent)
+            dimAmount = 0f
+            windowAnimations = 0
         }
 
     private fun maximumOverlayAlpha(context: Context): Float {

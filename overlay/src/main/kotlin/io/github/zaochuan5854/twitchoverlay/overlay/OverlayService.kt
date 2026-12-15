@@ -232,7 +232,7 @@ class OverlayService : LifecycleService() {
         } else {
             notificationManager.notify(NOTIFICATION_ID, buildNotification(channel, paused))
         }
-        if (!paused) renderer?.let { overlayWindow.show(it.view) }
+        if (!paused) showRenderer()
         updateRenderingEnabled()
         OverlayController.mutableState.value = OverlayState.Running(channel, paused)
     }
@@ -244,13 +244,25 @@ class OverlayService : LifecycleService() {
             updateRenderingEnabled()
             overlayWindow.hide()
         } else {
-            renderer?.let { overlayWindow.show(it.view) }
+            showRenderer()
             updateRenderingEnabled()
         }
         if (foregroundStarted) {
             notificationManager.notify(NOTIFICATION_ID, buildNotification(channel, paused))
         }
         OverlayController.mutableState.value = OverlayState.Running(channel, paused)
+    }
+
+    /** 表示中の描画方式の View をオーバーレイウィンドウに載せる。 */
+    private fun showRenderer() {
+        when (val current = renderer) {
+            is GlCommentRenderer -> overlayWindow.showWithWindowSurface(
+                current.view,
+                current.surfaceCallback,
+            )
+            null -> Unit
+            else -> overlayWindow.show(current.view)
+        }
     }
 
     private fun setScreenInteractive(interactive: Boolean) {
